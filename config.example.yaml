@@ -219,9 +219,9 @@ pool:
   # Shared by Linux and Windows; 0 disables each control.
   # With paced host_available admission, this is submissions per rolling
   # boot_start_interval, not unresolved boots. 2 + 15s means two cold clone
-  # POSTs AND independently two cold power POSTs per rolling 15 seconds.
-  # Warm promotions bypass cold pacing; clone task/readiness duration holds
-  # no slot. Refused/cancelled-before-POST work spends no window entry.
+  # POSTs AND independently two power POSTs (warm promotions + cold starts)
+  # per rolling 15 seconds. Clone task/readiness duration holds no slot.
+  # Refused/cancelled-before-POST work spends no window entry.
   # Fresh host available RAM/CPU determine admission, without subtracting
   # pending/started configured RAM. reserve_fraction 0.15 stops at 85% used.
   # Ownership claims and exact task/process evidence remain observational.

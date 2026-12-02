@@ -11,33 +11,95 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestWarmBypassesColdTimerAndColdStillProgresses(t *testing.T) {
-	const interval = 80 * time.Millisecond
-	b := NewHostBootBudget(2, interval, 0)
+func TestWarmAndColdShareRollingPowerWindowUnderBacklog(t *testing.T) {
+	const interval = 30 * time.Millisecond
+	const limit = 2
+	b := NewHostBootBudget(limit, interval, 0)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	// Fill the cold window, then keep another request waiting on its clock.
-	require.NoError(t, b.paceAction(ctx, "pve1", nil))
-	require.NoError(t, b.paceAction(ctx, "pve1", nil))
-	firstReturned := time.Now()
-	cold := make(chan time.Time, 1)
+
+	type submission struct {
+		warm bool
+		at   time.Time
+	}
+	const warmCount, coldCount = 10, 4
+	posted := make(chan submission, warmCount+coldCount)
+	done := make(chan error, warmCount+coldCount)
+	start := make(chan struct{})
+	enqueue := func(warm bool) {
+		go func() {
+			<-start
+			done <- b.dispatch(ctx, "pve1", warm, false, func(mark func()) error {
+				mark()
+				posted <- submission{warm, time.Now()}
+				return nil
+			})
+		}()
+	}
+	for range warmCount {
+		enqueue(true)
+	}
+	for range coldCount {
+		enqueue(false)
+	}
+	close(start)
+
+	for range warmCount + coldCount {
+		require.NoError(t, <-done)
+	}
+	var ordered []submission
+	for range warmCount + coldCount {
+		ordered = append(ordered, <-posted)
+	}
+	for i := limit; i < len(ordered); i++ {
+		require.GreaterOrEqual(t, ordered[i].at.Sub(ordered[i-limit].at), interval,
+			"warm and cold power POSTs cannot exceed the combined budget")
+	}
+	seenWarm, seenCold := 0, 0
+	coldBeforeWarmFinished := false
+	for _, p := range ordered {
+		if p.warm {
+			seenWarm++
+		} else {
+			seenCold++
+			coldBeforeWarmFinished = coldBeforeWarmFinished || seenWarm < warmCount
+		}
+	}
+	require.Equal(t, warmCount, seenWarm)
+	require.Equal(t, coldCount, seenCold)
+	require.True(t, coldBeforeWarmFinished, "sustained warm demand must not starve ready cold power")
+}
+
+func TestWaitingPowerWorkerRefreshesItsSample(t *testing.T) {
+	const interval = 50 * time.Millisecond
+	b := NewHostBootBudget(1, interval, 0)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	prepared, proceed := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	samples := 0
 	go func() {
-		_ = b.paceAction(ctx, "pve1", func(mark func()) error { mark(); cold <- time.Now(); return nil })
+		done <- b.dispatchPrepared(ctx, "pve1", true, false, func(ctx context.Context) error {
+			samples++
+			if samples == 1 {
+				close(prepared)
+				select {
+				case <-proceed:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return nil
+		}, func(mark func()) error {
+			mark()
+			return nil
+		})
 	}()
-	// Warm requests ignore the 15s-equivalent timer, including while a cold
-	// waiter is sleeping; cold requests keep their original minimum spacing.
-	for range 2 {
-		require.NoError(t, b.warmAction(ctx, "pve1", func(mark func()) error { mark(); return nil }))
-	}
-	warmReturned := time.Now()
-	require.Less(t, warmReturned.Sub(firstReturned), interval)
-	select {
-	case at := <-cold:
-		require.GreaterOrEqual(t, at.Sub(firstReturned), interval-time.Millisecond)
-		t.Logf("local gate replay: 2 warm POSTs in %s; next cold POST at %s (configured interval %s)", warmReturned.Sub(firstReturned), at.Sub(firstReturned), interval)
-	case <-ctx.Done():
-		t.Fatal("cold work starved")
-	}
+	<-prepared
+	require.NoError(t, b.paceAction(ctx, "pve1", nil), "another start wins during the original sample")
+	close(proceed)
+	require.NoError(t, <-done)
+	require.Equal(t, 2, samples, "the delayed warm POST must use a fresh sample")
 }
 
 func TestWarmPriorityForContemporaneousSubmission(t *testing.T) {
@@ -78,15 +140,21 @@ func TestWarmAndCloneSubmissionRespectRecoveryAndCancellation(t *testing.T) {
 }
 
 func TestClonePostClockIndependentOfWarmAndColdPower(t *testing.T) {
-	const interval = 30 * time.Millisecond
-	b := NewHostBootBudget(2, interval, 0)
-	require.NoError(t, b.dispatch(t.Context(), "pve1", false, true, nil))
-	first := time.Now()
-	require.NoError(t, b.warmAction(t.Context(), "pve1", func(mark func()) error { mark(); return nil }))
+	b := NewHostBootBudget(2, time.Hour, 0)
+	require.NoError(t, b.warmAction(t.Context(), "pve1", nil))
 	require.NoError(t, b.paceAction(t.Context(), "pve1", nil))
-	require.NoError(t, b.dispatch(t.Context(), "pve1", false, true, nil))
-	require.NoError(t, b.dispatch(t.Context(), "pve1", false, true, nil))
-	require.GreaterOrEqual(t, time.Since(first), interval-time.Millisecond)
+
+	// Both clone slots remain usable even with a full power window.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	for range 2 {
+		require.NoError(t, b.dispatch(ctx, "pve1", false, true, nil))
+	}
+	n := b.node("pve1")
+	n.pace.Lock()
+	require.Len(t, n.starts.times, 2, "clones cannot add power entries")
+	require.Len(t, n.clones.times, 2)
+	n.pace.Unlock()
 }
 
 type stoppedCloneBarrier struct {
@@ -109,7 +177,9 @@ func TestPacedCloneDoesNotOccupyWarmReadinessSlots(t *testing.T) {
 	st := newTestStore(t)
 	adm := &pacedAdmitterStub{fakeAdmitter: newFakeAdmitter(map[string]uint64{"pve1": 32 * gib}), allow: true}
 	p := &stoppedCloneBarrier{heldBootProv: &heldBootProv{fakeProv: &fakeProv{}, entered: make(chan int, 4), release: make(chan struct{})}, cloneEntered: make(chan struct{}), cloneRelease: make(chan struct{})}
-	b := NewHostBootBudget(1, time.Hour, 0)
+	// The late cold start should wait for the warm power entry to expire
+	// after the held clone is released, rather than stalling test teardown.
+	b := NewHostBootBudget(1, 50*time.Millisecond, 0)
 	m := newTestManager(t, st, p, Config{Capacity: adm, WindowsBootBudget: b, Profiles: []ProfileSettings{{Name: "p", MemoryMB: 4096, MaxConcurrentRunners: 10}}})
 	t.Cleanup(m.Close)
 	seedWarmRow(t, st, 60001, "p")
@@ -192,10 +262,8 @@ func TestExhaustedWarmBurstGivesDueColdAnExplicitTurn(t *testing.T) {
 		require.NoError(t, b.warmAction(t.Context(), "pve1", nil))
 	}
 	n := b.node("pve1")
-	n.pace.Lock()
-	n.starts.submitted(time.Now())
-	n.starts.submitted(time.Now())
-	n.pace.Unlock()
+	// A clone must not reset an exhausted warm power priority burst.
+	require.NoError(t, b.dispatch(t.Context(), "pve1", false, true, nil))
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	order := make(chan string, 17)
@@ -221,22 +289,27 @@ func TestExhaustedWarmBurstGivesDueColdAnExplicitTurn(t *testing.T) {
 
 func TestCancelledColdTurnDoesNotStrandWarm(t *testing.T) {
 	b := NewHostBootBudget(2, time.Hour, 0)
-	require.NoError(t, b.paceAction(t.Context(), "pve1", nil))
-	require.NoError(t, b.paceAction(t.Context(), "pve1", nil))
+	for range 2 {
+		require.NoError(t, b.warmAction(t.Context(), "pve1", nil))
+	}
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- b.paceAction(ctx, "pve1", nil) }()
 	n := b.node("pve1")
 	require.Eventually(t, func() bool { n.pace.Lock(); defer n.pace.Unlock(); return len(n.coldWaiting) == 1 }, time.Second, time.Millisecond)
-	for range 4 {
-		require.NoError(t, b.warmAction(t.Context(), "pve1", nil))
-	}
 	cancel()
 	require.ErrorIs(t, <-done, context.Canceled)
-	require.NoError(t, b.warmAction(t.Context(), "pve1", nil))
 	n.pace.Lock()
-	defer n.pace.Unlock()
 	require.Empty(t, n.coldWaiting)
+	require.Len(t, n.starts.times, 2, "cancelled cold waiter must not charge a slot")
+	for i := range n.starts.times {
+		n.starts.times[i] = time.Now().Add(-b.interval)
+	}
+	n.pace.Unlock()
+	warmCtx, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	require.NoError(t, b.warmAction(warmCtx, "pve1", nil))
 }
 
 func TestHostCloneBoundReleasesAfterFailureAndCancellation(t *testing.T) {

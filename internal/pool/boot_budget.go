@@ -22,7 +22,6 @@ type WindowsBootBudget struct {
 }
 
 type coldWaiter struct {
-	clone bool
 	ready bool
 }
 
@@ -83,18 +82,10 @@ func (w *submissionWindow) delay(now time.Time, limit int64, interval time.Durat
 
 func (w *submissionWindow) submitted(now time.Time) { w.times = append(w.times, now) }
 
-// Caller holds pace. Cold timers do not earn a turn until their POST is due.
-func (n *bootNode) coldDue(limit int64, interval time.Duration) bool {
-	now := time.Now()
+// Caller holds pace and has already checked the shared power window.
+func (n *bootNode) coldPowerReady() bool {
 	for waiter := range n.coldWaiting {
-		if !waiter.ready {
-			continue
-		}
-		window := &n.starts
-		if waiter.clone {
-			window = &n.clones
-		}
-		if window.delay(now, limit, interval) == 0 {
+		if waiter.ready {
 			return true
 		}
 	}
@@ -217,13 +208,13 @@ func (b *WindowsBootBudget) paceAdmission(ctx context.Context, node string, admi
 	})
 }
 
-// paceAction retains spacing for cold power requests and JIT restarts.
+// paceAction uses the host power window for cold power requests and JIT restarts.
 func (b *WindowsBootBudget) paceAction(ctx context.Context, node string, action func(markSubmitted func()) error) error {
 	return b.dispatch(ctx, node, false, false, action)
 }
 
-// warmAction bypasses cold pacing, but shares the POST boundary and the
-// accountant's fresh actual-host pressure check. No readiness slot is held.
+// warmAction shares the host power window while retaining bounded priority.
+// The POST boundary doesn't hold a readiness slot.
 func (b *WindowsBootBudget) warmAction(ctx context.Context, node string, action func(func()) error) error {
 	return b.dispatch(ctx, node, true, false, action)
 }
@@ -248,8 +239,8 @@ func (b *WindowsBootBudget) dispatchPrepared(ctx context.Context, node string, w
 	n := b.node(node)
 	countedWarm := false
 	var waiter *coldWaiter
-	if !warm {
-		waiter = &coldWaiter{clone: clone, ready: prepare == nil}
+	if !warm && !clone {
+		waiter = &coldWaiter{ready: prepare == nil}
 		n.pace.Lock()
 		n.coldWaiting[waiter] = struct{}{}
 		n.pace.Unlock()
@@ -263,17 +254,13 @@ func (b *WindowsBootBudget) dispatchPrepared(ctx context.Context, node string, w
 	prepared := prepare == nil
 	for {
 		if !prepared {
-			// Cold clocks still pace actual submissions. Do not fetch a sample
-			// fifteen seconds before it could be used.
+			// Do not fetch a live host sample before its submission window opens.
 			n.pace.Lock()
 			window := &n.starts
 			if clone {
 				window = &n.clones
 			}
 			delay := window.delay(time.Now(), b.limit, b.interval)
-			if warm {
-				delay = 0
-			}
 			n.pace.Unlock()
 			if delay > 0 {
 				timer := time.NewTimer(delay)
@@ -288,6 +275,11 @@ func (b *WindowsBootBudget) dispatchPrepared(ctx context.Context, node string, w
 			if err != nil {
 				var retry *startRetry
 				if !warm && errors.As(err, &retry) {
+					if waiter != nil {
+						n.pace.Lock()
+						waiter.ready = false
+						n.pace.Unlock()
+					}
 					timer := time.NewTimer(max(time.Until(retry.at), time.Millisecond))
 					select {
 					case <-ctx.Done():
@@ -316,13 +308,21 @@ func (b *WindowsBootBudget) dispatchPrepared(ctx context.Context, node string, w
 			window = &n.clones
 		}
 		delay := window.delay(time.Now(), b.limit, b.interval)
-		// Sleep outside the POST lock: a cold timer must not block a warm
-		// promotion. Bound priority to one host-sized burst so cold work wins
-		// a turn even with contemporaneous warm requests.
-		coldTurn := warm && n.warmBurst >= b.limit && n.coldDue(b.limit, b.interval)
-		if coldTurn || (!warm && (delay > 0 || (n.warmWaiting.Load() > 0 && n.warmBurst < b.limit))) {
+		// Sleep outside the POST lock. Warm and cold power share n.starts,
+		// but a clone uses its own window and cannot consume a cold-power turn.
+		// Prioritize at most one host-sized warm burst before serving ready cold work.
+		yieldPowerTurn := !clone && (warm && n.warmBurst >= b.limit && n.coldPowerReady() ||
+			!warm && n.warmWaiting.Load() > 0 && n.warmBurst < b.limit)
+		if delay > 0 || yieldPowerTurn {
+			// Another worker used a slot while this one was sampling. A
+			// real window wait invalidates that sample; fetch a fresh one
+			// at the next opportunity. A previously ready cold worker
+			// keeps its fairness turn until the refresh succeeds or backs off.
+			if delay > 0 && prepare != nil {
+				prepared = false
+			}
 			n.pace.Unlock()
-			if warm || delay <= 0 {
+			if delay <= 0 {
 				delay = time.Millisecond
 			}
 			timer := time.NewTimer(delay)
@@ -350,7 +350,7 @@ func (b *WindowsBootBudget) dispatchPrepared(ctx context.Context, node string, w
 			// ledger must not let a stream of refusals starve cold requests.
 			if warm {
 				n.warmBurst = min(b.limit, n.warmBurst+1)
-			} else {
+			} else if !clone {
 				n.warmBurst = 0
 			}
 			submitted := false
@@ -360,7 +360,7 @@ func (b *WindowsBootBudget) dispatchPrepared(ctx context.Context, node string, w
 			} else {
 				err = action(func() { submitted = true })
 			}
-			if submitted && !warm {
+			if submitted {
 				window.submitted(time.Now())
 			}
 			return err
@@ -370,9 +370,11 @@ func (b *WindowsBootBudget) dispatchPrepared(ctx context.Context, node string, w
 			if warm {
 				return errors.Join(errStartCapacityDeferred, err)
 			}
-			n.pace.Lock()
-			waiter.ready = false
-			n.pace.Unlock()
+			if waiter != nil {
+				n.pace.Lock()
+				waiter.ready = false
+				n.pace.Unlock()
+			}
 			prepared = false
 			timer := time.NewTimer(max(time.Until(retry.at), time.Millisecond))
 			select {

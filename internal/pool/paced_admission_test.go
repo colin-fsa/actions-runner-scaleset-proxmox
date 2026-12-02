@@ -112,12 +112,20 @@ func TestPacedLinkedWarmCloneDoesNotHoldLaunchCapacity(t *testing.T) {
 		row.StartWorkerDeadline = deadline
 	})
 	require.NoError(t, err)
-	m.runBoot(context.Background(), booting, deadline, capacityClaim{release: func() {}})
+	released := 0
+	m.runBoot(context.Background(), booting, deadline, capacityClaim{release: func() { released++ }})
+	require.Equal(t, 1, released, "a deferred promotion releases its pre-POST claim")
 	require.Equal(t, 1, adm.calls, "power-on still consults the fresh paced gate")
 	require.Empty(t, prov.starts, "insufficient RAM must prevent the power-on")
 	warm, err := st.Get(booting.VMID)
 	require.NoError(t, err)
 	require.Equal(t, store.StateWarm, warm.State)
+	require.Equal(t, store.PoolKindWarm, warm.PoolKind)
+	require.Zero(t, warm.BootAttempts)
+	n := m.cfg.WindowsBootBudget.node("pve1")
+	n.pace.Lock()
+	defer n.pace.Unlock()
+	require.Empty(t, n.starts.times, "a pressure refusal cannot consume the power window")
 }
 
 func TestReturnUndeliveredJITOnlyRequeuesExactUnclaimedAssignment(t *testing.T) {
