@@ -45,16 +45,22 @@ func TestPacedColdConcurrentSubmissionsAndCancelledWait(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, <-done, context.Canceled)
 	require.EqualValues(t, 2, submitted.Load())
-	// A cancelled/refused request cannot poison another node or the warm path.
-	require.NoError(t, b.warmAction(t.Context(), "pve1", nil))
+	// The full power window also holds warm requests on this node.
+	warmCtx, stopWarm := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer stopWarm()
+	require.ErrorIs(t, b.warmAction(warmCtx, "pve1", nil), context.DeadlineExceeded)
+	// The cancellation and full window cannot poison another node.
+	require.NoError(t, b.warmAction(t.Context(), "pve2", nil))
 	require.NoError(t, b.paceAction(t.Context(), "pve2", nil))
 }
 
-func TestRefusedColdRequestDoesNotSpendWindowAmbiguousSubmissionDoes(t *testing.T) {
+func TestRefusedWarmRequestDoesNotSpendWindowAmbiguousSubmissionDoes(t *testing.T) {
 	b := NewHostBootBudget(1, time.Hour, 0)
 	failure := errors.New("not admitted")
-	require.ErrorIs(t, b.paceAction(t.Context(), "pve1", func(func()) error { return failure }), failure)
-	require.ErrorIs(t, b.paceAction(t.Context(), "pve1", func(mark func()) error { mark(); return failure }), failure)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	require.ErrorIs(t, b.warmAction(ctx, "pve1", func(func()) error { return failure }), failure)
+	require.ErrorIs(t, b.warmAction(ctx, "pve1", func(mark func()) error { mark(); return failure }), failure)
 	n := b.node("pve1")
 	n.pace.Lock()
 	defer n.pace.Unlock()

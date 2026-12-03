@@ -3163,7 +3163,8 @@ func (m *manager) runBoot(ctx context.Context, row *store.VM, deadline time.Time
 	}
 	powerCtx, issued, err := m.startBootWorker(ctx, pv, row, ps, true, claim.beginStart)
 	defer nodecap.ReportPacedWorkerDone(powerCtx)
-	if errors.Is(err, errStartCapacityDeferred) {
+	if errors.Is(err, errStartCapacityDeferred) && !issued {
+		claim.release()
 		m.keepDeferredStartWarm(row)
 		return
 	}

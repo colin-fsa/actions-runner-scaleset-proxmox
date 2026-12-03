@@ -99,17 +99,18 @@ With paced `host_available` admission enabled, `pool.boots_per_node` is
 **submissions per rolling `pool.boot_start_interval` window**, per Proxmox
 node across profiles, operating systems and scale sets. For example, `2` and
 `15s` permit two cold clone POSTs in a rolling 15 seconds and, independently,
-two cold power POSTs in a rolling 15 seconds. These are separate operation
-clocks, not a single combined allowance. Clone/configuration task duration and
-guest readiness never retain a slot. Ambiguous submissions consume their
+two power POSTs (warm promotions and cold starts combined) in a rolling 15
+seconds. These are separate operation clocks, not a single combined allowance.
+Clone/configuration task duration and guest readiness never retain a slot. Ambiguous submissions consume their
 window entry; refusal or cancellation before submission does not. This budget
 is local to one elected controller, not multiple independent controllers.
 
-Warm promotions retain their intentional cold-timer bypass. They share the
-serialized POST boundary and fresh host pressure/fencing checks, not an
-outstanding-boot semaphore. After one host-sized priority burst, warm requests
-yield to a due cold request. `windows_boots_per_node` remains a compatibility
-alias; do not set both names. Defaults are `0` and `0s`. Without both positive
+Warm promotions share the power submission window, serialized POST boundary,
+and fresh host pressure/fencing checks with cold starts. After one host-sized
+priority burst, warm requests yield to a due cold power request; clone POSTs do
+not use a power turn. Waiting for a submission window does not hold the POST
+lock. `windows_boots_per_node` remains a compatibility alias; do not set both
+names. Defaults are `0` and `0s`. Without both positive
 pacing settings, the legacy concurrent/readiness slot behavior is unchanged.
 Per-profile runner ceilings remain independent.
 

@@ -316,12 +316,20 @@ func TestMixedBacklogBoundsPressureAndMakesColdProgress(t *testing.T) {
 	h.mu.Lock()
 	maxClones, maxPending, maxMemory, powered := h.maxClones, h.maxPending, h.maxMemory, len(h.posted)
 	clonePosts := append([]time.Time(nil), h.clonePosts...)
+	powerPosts := make([]time.Time, 0, len(h.posted))
+	for _, id := range h.posted {
+		powerPosts = append(powerPosts, h.guests[id].started)
+	}
 	h.mu.Unlock()
 	require.Equal(t, 4, maxClones, "clone task duration does not throttle later windows")
 	require.GreaterOrEqual(t, maxPending, 2, "readiness does not impose an outstanding-start bound")
 	require.LessOrEqual(t, maxMemory, uint64(124*gib), "all actually running shapes preserve the 4 GiB host reserve")
 	for i := 2; i < len(clonePosts); i++ {
 		require.GreaterOrEqual(t, clonePosts[i].Sub(clonePosts[i-2]), interval)
+	}
+	for i := 2; i < len(powerPosts); i++ {
+		require.GreaterOrEqual(t, powerPosts[i].Sub(powerPosts[i-2]), interval,
+			"real manager's warm and cold starts share the same rolling window")
 	}
 	t.Logf("mixed backlog: arrivals=%d, powered=%d, max clone tasks=%d, max outstanding starts=%d, max actual guest RAM=%.0f GiB; every readiness worker still blocked", arrivals*2, powered, maxClones, maxPending, float64(maxMemory)/float64(gib))
 	releaseReady()
