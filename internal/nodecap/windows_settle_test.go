@@ -93,6 +93,9 @@ func TestWindowsSettledCreditRequiresFreshHostAndOnlineEvidence(t *testing.T) {
 	rows[5]["name"] = "reused-vmid"
 	rs.setRows(rows)
 	require.Equal(t, uint64(2*gib), available(true), "fresh PVE guest identity must match")
+	rows[6]["uptime"] = -7
+	rs.setRows(rows)
+	require.Zero(t, available(true), "negative uptime preserves its hold without invalidating inventory")
 	rows[6]["uptime"] = 1
 	rs.setRows(rows)
 	require.Zero(t, available(true), "same name with a restarted QEMU process cannot retain the credit")
@@ -119,4 +122,24 @@ func TestWindowsSettledCreditIgnoresUnstartedAndNewerGeneration(t *testing.T) {
 	a.ObserveWindowsOnline("pve1", "test", 12001, gen, now.Add(-time.Second), now)
 	require.True(t, a.res[1].online.first.IsZero())
 	require.True(t, a.res[2].online.first.IsZero())
+}
+
+func TestNegativeGuestUptimePreservesCapacityInventory(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	unknown := guestRow(12001, "pve1", 4*gib, 4)
+	unknown["uptime"] = -3
+	known := guestRow(12002, "pve1", 4*gib, 4)
+	known["uptime"] = 80
+	rs := newResourceServer(t, []map[string]any{nodeRow("pve1", 32*gib, 20), unknown, known})
+	a := newAccountant(t, rs, func(o *Options) { o.WindowsOnlineSettleAfter = time.Minute })
+	snap, err := a.fetch(ctx)
+	require.NoError(t, err)
+	require.True(t, snap.guestPowered[12001])
+	require.Equal(t, uint64(4*gib), snap.guestMem[12001])
+	require.NotContains(t, snap.qemuRunning, 12001)
+	require.Equal(t, uint64(80), snap.qemuRunning[12002].uptime)
+	choices, err := a.Fits(ctx, Shape{MemoryBytes: 4 * gib}, []string{"pve1"})
+	require.NoError(t, err)
+	require.True(t, choices["pve1"])
 }

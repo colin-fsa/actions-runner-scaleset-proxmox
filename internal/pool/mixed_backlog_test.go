@@ -334,3 +334,58 @@ func TestMixedBacklogBoundsPressureAndMakesColdProgress(t *testing.T) {
 	t.Logf("mixed backlog: arrivals=%d, powered=%d, max clone tasks=%d, max outstanding starts=%d, max actual guest RAM=%.0f GiB; every readiness worker still blocked", arrivals*2, powered, maxClones, maxPending, float64(maxMemory)/float64(gib))
 	releaseReady()
 }
+
+func TestWindowsWarmDemandDuringCleanupUsesPacedAdmission(t *testing.T) {
+	const interval = 20 * time.Millisecond
+	h := &backlogHost{
+		guests: map[int]*backlogGuest{}, pending: map[int]bool{},
+		ready: make(chan int, 3), readiness: make(chan struct{}),
+		firstClones: make(chan struct{}), slowClones: make(chan struct{}),
+	}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	acct, err := nodecap.New(proxmox.NewClient(srv.URL), nodecap.Options{
+		MemoryMode: nodecap.MemoryModeHostAvailable, ReserveBytes: 4 * gib,
+		Refresh: time.Second, CPUMode: nodecap.CPUModeHostUsage, CPUUsageLimit: .8,
+		CPULaunchVCPUs: 1, PacedStartLimit: 2, PacedStartInterval: interval,
+		PacedTaskOwner: "runner@pve!test",
+	})
+	require.NoError(t, err)
+	st := newTestStore(t)
+	prov := &backlogProv{fakeProv: &fakeProv{}, h: h}
+	m := newTestManager(t, st, prov, Config{
+		Capacity: acct, WindowsBootBudget: NewHostBootBudget(2, interval, 0),
+		Profiles: []ProfileSettings{{Name: "windows", GuestOS: "windows", MemoryMB: 4096,
+			CPUCores: 4, HotSize: 1, WarmSize: 1, MaxConcurrentRunners: 2}},
+	})
+	t.Cleanup(func() { close(h.readiness); close(h.firstClones); close(h.slowClones); m.wg.Wait(); m.Close() })
+	ctx := t.Context()
+	now := time.Now()
+	for i, state := range []store.State{store.StateDestroying, store.StateWarm, store.StateWarm} {
+		id := 12001 + i
+		name := fmt.Sprintf("warm-%d", id)
+		h.guests[id] = &backlogGuest{id: id, name: name, profile: "windows"}
+		require.NoError(t, st.Insert(&store.VM{VMID: id, Node: "pve1", Name: name,
+			Profile: "windows", State: state, PoolKind: store.PoolKindWarm,
+			CreatedAt: now.Add(time.Duration(i) * time.Second), StateSince: now, UpdatedAt: now}))
+	}
+	m.SetDesiredCount(2)
+	m.reconcileProfileOnce(ctx, "windows")
+	select {
+	case id := <-h.ready:
+		require.Equal(t, 12002, id)
+	case <-time.After(3 * time.Second):
+		t.Fatal("cleanup blocked promotion of the unrelated warm Windows VM")
+	}
+	m.reconcileProfileOnce(ctx, "windows")
+	quarantined, err := st.Get(12001)
+	require.NoError(t, err)
+	require.Equal(t, store.StateDestroying, quarantined.State)
+	left, err := st.Get(12003)
+	require.NoError(t, err)
+	require.Equal(t, store.StateWarm, left.State, "cleanup and booting guests must count toward the active limit")
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	require.Equal(t, []int{12002}, h.posted)
+	require.Empty(t, h.clonePosts)
+}

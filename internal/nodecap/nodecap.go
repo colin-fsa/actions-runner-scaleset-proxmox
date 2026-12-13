@@ -1348,7 +1348,7 @@ type admissionResource struct {
 	VMID     uint64 `json:"vmid"`
 	Tags     string `json:"tags"`
 	Name     string `json:"name"`
-	Uptime   uint64 `json:"uptime"`
+	Uptime   int64  `json:"uptime"`
 }
 
 // fetch reads GET /cluster/resources and projects it into a snapshot.
@@ -1405,8 +1405,11 @@ func (a *Accountant) fetch(ctx context.Context) (*snapshot, error) {
 			// faithful record of who is actually consuming live host RAM — the
 			// thing host_available mode keys its holds and retirement on.
 			snap.guestPowered[vmid] = r.Status != guestStopped
-			if snap.qemuRunning != nil && r.Type == "qemu" && r.Status == "running" {
-				snap.qemuRunning[vmid] = qemuIdentity{node: r.Node, name: r.Name, uptime: r.Uptime}
+			// A transient negative uptime is not boot identity evidence.
+			// Keep the guest's actual power state and allocation, but do
+			// not let its uptime invalidate the rest of cluster inventory.
+			if snap.qemuRunning != nil && r.Type == "qemu" && r.Status == "running" && r.Uptime > 0 {
+				snap.qemuRunning[vmid] = qemuIdentity{node: r.Node, name: r.Name, uptime: uint64(r.Uptime)} //nolint:gosec // uptime was checked positive above
 			}
 			if !a.holdsMemory(r.Status, r.Tags, vmid) {
 				continue
