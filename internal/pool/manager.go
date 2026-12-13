@@ -2060,12 +2060,22 @@ func (m *manager) reconcileProfileOnce(ctx context.Context, profile string) {
 
 	// Promote warm -> hot first (cheap).
 	promoteCount := needHot
+	preserveWarm := false
+	if ps.settings.GuestOS == "windows" && ps.settings.GuestType != config.GuestTypeLXC && m.pacedStartAdmitter() != nil {
+		// Cleanup still blocks all clones. An existing warm VM may
+		// serve queued work without creating another guest, but only
+		// through the normal fresh host admission and shared boot pacer.
+		preserveWarm = pendingCleanup(stats) > 0 && burstDeficit(stats, inflight, hotProv, desired, credit) > 0
+		if preserveWarm {
+			promoteCount = warmDemandDuringCleanup(stats, inflight, hotProv, desired, ps.settings.MaxConcurrentRunners, credit)
+		}
+	}
 	if promoteCount > stats.Warm {
 		promoteCount = stats.Warm
 	}
 	if promoteCount > 0 {
 		m.promoteN(ctx, profile, promoteCount)
-		needHot -= promoteCount
+		needHot = max(0, needHot-promoteCount)
 	}
 	// Clone whatever's left.
 	for range needHot {
@@ -2087,7 +2097,11 @@ func (m *manager) reconcileProfileOnce(ctx context.Context, profile string) {
 	}
 
 	m.shrinkHotPool(profile, hotSize, desired, stats.Busy())
-	m.shrinkWarmPool(profile, warmSize)
+	// Do not cull a warm VM we may need to retry while cleanup is
+	// suppressing clones and there is still unmet Windows demand.
+	if !preserveWarm {
+		m.shrinkWarmPool(profile, warmSize)
+	}
 
 	// Capacity admission may have refused this profile's demand-driven
 	// clones. Acting on the flag set by a PREVIOUS pass (clone dispatch
@@ -2223,7 +2237,7 @@ func computeCloneNeeds(stats Stats, inflight, hotProv, warmProv, hotSize, warmSi
 	// Do not replace them while cleanup is pending: an undeletable clone must
 	// apply backpressure instead of turning a persistent startup error into a
 	// fleet of leaked VMs. Existing usable VMs may still be assigned.
-	if stats.Draining+stats.Destroying+stats.Poison > 0 {
+	if pendingCleanup(stats) > 0 {
 		return 0, 0
 	}
 
@@ -2279,6 +2293,21 @@ func computeCloneNeeds(stats Stats, inflight, hotProv, warmProv, hotSize, warmSi
 		needWarm = 0
 	}
 	return needHot, needWarm
+}
+
+func pendingCleanup(stats Stats) int {
+	return stats.Draining + stats.Destroying + stats.Poison
+}
+
+// warmDemandDuringCleanup never enables replacement clones or standby
+// top-ups. Count all cleanup rows against the cap until deletion succeeds.
+func warmDemandDuringCleanup(stats Stats, inflight, hotProv, desired, profileMax int, credit returningCredit) int {
+	cleanup := pendingCleanup(stats)
+	if cleanup == 0 {
+		return 0
+	}
+	occupied := stats.Available() + stats.Recycling + hotProv + inflight + stats.Busy() + cleanup
+	return max(0, min(stats.Warm, profileMax-occupied, burstDeficit(stats, inflight, hotProv, desired, credit)))
 }
 
 // burstDeficit is how many hot VMs GitHub's demand signal wants beyond
