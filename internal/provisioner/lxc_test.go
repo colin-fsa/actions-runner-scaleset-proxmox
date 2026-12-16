@@ -45,15 +45,18 @@ type lxcCT struct {
 // status. Every task completes immediately with exit status OK unless
 // failPath matches.
 type lxcFake struct {
-	t        *testing.T
-	mu       sync.Mutex
-	node     string
-	cts      map[int]*lxcCT
-	qemu     string // raw JSON array for GET /nodes/{node}/qemu
-	reqs     []lxcReq
-	failPath map[string]string // "METHOD path" -> 500 status text
-	rules    map[int][]map[string]any
-	tasks    int
+	t                      *testing.T
+	mu                     sync.Mutex
+	node                   string
+	cts                    map[int]*lxcCT
+	qemu                   string // raw JSON array for GET /nodes/{node}/qemu
+	reqs                   []lxcReq
+	failPath               map[string]string // "METHOD path" -> 500 status text
+	rules                  map[int][]map[string]any
+	tasks                  int
+	volumes                map[string]int
+	clusterCollision       int
+	storageInventoryHidden bool
 
 	// Source-template lock model: PVE holds `lock: disk` on the source
 	// container for the whole clone. A clone POST against a locked
@@ -73,6 +76,7 @@ func newLXCFake(t *testing.T) (*lxcFake, *httptest.Server) {
 		cts:       map[int]*lxcCT{},
 		qemu:      `[]`,
 		failPath:  map[string]string{},
+		volumes:   map[string]int{},
 		rules:     map[int][]map[string]any{},
 		locked:    map[int]bool{},
 		taskLocks: map[string]int{},
@@ -161,6 +165,42 @@ func (f *lxcFake) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSONData(w, map[string]any{"upid": parts[3], "status": "stopped", "exitstatus": "OK"})
 		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/access/permissions" {
+		perms := map[string]any{}
+		if !f.storageInventoryHidden {
+			perms[r.URL.Query().Get("path")] = map[string]int{"Datastore.Allocate": 1}
+		}
+		writeJSONData(w, perms)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/cluster/resources" {
+		out := []map[string]any{}
+		if f.clusterCollision != 0 {
+			out = append(out, map[string]any{"vmid": f.clusterCollision, "type": "qemu"})
+		}
+		for id := range f.cts {
+			out = append(out, map[string]any{"vmid": id, "type": "lxc"})
+		}
+		writeJSONData(w, out)
+		return
+	}
+	if len(parts) >= 5 && parts[2] == "storage" && parts[4] == "content" {
+		if r.Method == http.MethodGet {
+			out := []map[string]any{}
+			for id, owner := range f.volumes {
+				if !f.storageInventoryHidden && strings.HasPrefix(id, parts[3]+":") {
+					out = append(out, map[string]any{"volid": id, "vmid": owner, "format": "raw", "content": "rootdir"})
+				}
+			}
+			writeJSONData(w, out)
+			return
+		}
+		if r.Method == http.MethodDelete && len(parts) == 6 {
+			delete(f.volumes, parts[5])
+			writeJSONData(w, f.newUPID("imgdel", 0))
+			return
+		}
 	}
 	if len(parts) < 4 || parts[2] != "lxc" {
 		http.NotFound(w, r)
@@ -380,7 +420,7 @@ func TestLXC_StartStopDestroyRouting(t *testing.T) {
 	del := f.find(http.MethodDelete, "/nodes/pve1/lxc/10050")
 	require.Len(t, del, 1)
 	require.Equal(t, "1", del[0].Query.Get("purge"))
-	require.Equal(t, "1", del[0].Query.Get("force"))
+	require.Empty(t, del[0].Query.Get("force"), "do not force destroy a still-running CT")
 	require.Len(t, f.find(http.MethodPost, "/nodes/pve1/lxc/10050/status/shutdown"), 2, "running container is shut down before delete")
 	require.True(t, p.IsRecentlyDestroyed(10050, time.Minute))
 
@@ -392,6 +432,86 @@ func TestLXC_StartStopDestroyRouting(t *testing.T) {
 
 	require.ErrorIs(t, p.SnapshotCreate(context.Background(), vm, "x"), ErrLXCSnapshotUnsupported)
 	require.ErrorIs(t, p.SnapshotRollback(context.Background(), vm, "x"), ErrLXCSnapshotUnsupported)
+}
+
+func setOwnedCTCleanupFixture(t *testing.T, f *lxcFake, p *pmox, id int) (string, *VM) {
+	t.Helper()
+	p.cfg.VMIDRange.Min, p.cfg.VMIDRange.Max = 10000, 10999
+	p.cfg.Storage.Disk = "local-lvm" // linked clones still inherit the template rootfs pool
+	ownerTags, err := tags.Initial(p.scaleSetName, "ct", "")
+	require.NoError(t, err)
+	disk := fmt.Sprintf("fast-lvm:vm-%d-disk-0", id)
+	f.cts[id] = &lxcCT{Name: "test", Running: true, Config: map[string]any{
+		"hostname": "gh-runner-test-unique", "tags": tags.Encode(ownerTags),
+		"rootfs": disk + ",size=80G",
+		"mp0":    "/host/shared,mp=/shared",
+		"mp1":    "fast-lvm:base-9100-disk-0,mp=/template",
+		"mp2":    "fast-lvm:vm-999-disk-1,mp=/not-ours",
+		"mp3":    fmt.Sprintf("other:vm-%d-disk-0,mp=/unconfigured", id),
+	}}
+	f.volumes[disk] = id
+	f.volumes["fast-lvm:vm-999-disk-1"] = 999
+	f.volumes[fmt.Sprintf("fast-lvm:vm-%d-disk-9", id)] = id
+	return disk, &VM{VMID: id, Node: "pve1", GuestType: config.GuestTypeLXC}
+}
+
+func TestLXC_DestroyReclaimsOnlyCapturedOwnedVolume(t *testing.T) {
+	t.Parallel()
+	f, srv := newLXCFake(t)
+	p := newLXCProvisioner(t, srv)
+	disk, vm := setOwnedCTCleanupFixture(t, f, p, 10050)
+	require.NoError(t, p.Destroy(context.Background(), vm))
+	require.Len(t, f.find(http.MethodDelete, "/nodes/pve1/storage/fast-lvm/content/"+disk), 1)
+	require.Len(t, f.volumes, 2, "unrelated and uncaptured volumes remain")
+	require.True(t, p.IsRecentlyDestroyed(vm.VMID, time.Minute))
+}
+
+func TestLXC_DestroyDoesNotFreeDiskReusedByAnotherGuest(t *testing.T) {
+	t.Parallel()
+	f, srv := newLXCFake(t)
+	p := newLXCProvisioner(t, srv)
+	disk, vm := setOwnedCTCleanupFixture(t, f, p, 10050)
+	f.clusterCollision = vm.VMID
+	require.ErrorContains(t, p.Destroy(context.Background(), vm), "still exists in cluster")
+	require.Empty(t, f.find(http.MethodDelete, "/nodes/pve1/storage/fast-lvm/content/"+disk))
+	require.False(t, p.IsRecentlyDestroyed(vm.VMID, time.Minute))
+}
+
+func TestLXC_DestroyRetainsExactVolumeAcrossRetry(t *testing.T) {
+	t.Parallel()
+	f, srv := newLXCFake(t)
+	p := newLXCProvisioner(t, srv)
+	disk, vm := setOwnedCTCleanupFixture(t, f, p, 10050)
+	target := "/nodes/pve1/storage/fast-lvm/content/" + disk
+	f.failPath["DELETE "+target] = "filesystem in use"
+	require.ErrorContains(t, p.Destroy(context.Background(), vm), "remains after destroy")
+	require.False(t, p.IsRecentlyDestroyed(vm.VMID, time.Minute))
+	delete(f.failPath, "DELETE "+target)
+	require.NoError(t, p.Destroy(context.Background(), &VM{VMID: vm.VMID, Node: vm.Node}))
+	require.Len(t, f.find(http.MethodDelete, "/nodes/pve1/lxc/10050"), 1)
+	require.Len(t, f.find(http.MethodDelete, target), 2)
+	require.True(t, p.IsRecentlyDestroyed(vm.VMID, time.Minute))
+}
+
+func TestLXC_DestroyRejectsFilteredEmptyStorageInventory(t *testing.T) {
+	t.Parallel()
+	f, srv := newLXCFake(t)
+	p := newLXCProvisioner(t, srv)
+	disk, vm := setOwnedCTCleanupFixture(t, f, p, 10050)
+	f.storageInventoryHidden = true
+	require.ErrorContains(t, p.Destroy(context.Background(), vm), "filters storage inventory")
+	require.Empty(t, f.find(http.MethodDelete, "/nodes/pve1/storage/fast-lvm/content/"+disk))
+	require.False(t, p.IsRecentlyDestroyed(vm.VMID, time.Minute))
+}
+
+func TestLXC_DestroyRefusesIfShutdownFails(t *testing.T) {
+	t.Parallel()
+	f, srv := newLXCFake(t)
+	p := newLXCProvisioner(t, srv)
+	_, vm := setOwnedCTCleanupFixture(t, f, p, 10050)
+	f.failPath["POST /nodes/pve1/lxc/10050/status/shutdown"] = "shutdown failed"
+	require.ErrorContains(t, p.Destroy(context.Background(), vm), "stop before destroy")
+	require.Empty(t, f.find(http.MethodDelete, "/nodes/pve1/lxc/10050"))
 }
 
 func TestLXC_StartEnsuresFirewall(t *testing.T) {

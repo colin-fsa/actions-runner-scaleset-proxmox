@@ -301,6 +301,10 @@ type pmox struct {
 	// cloneLXCFromTemplate. Guarded by lxcCloneMu.
 	lxcCloneMu    sync.Mutex
 	lxcCloneLocks map[int]*sync.Mutex
+
+	// Exact clone volume identities retained while a teardown is retried.
+	lxcVolumeCleanup sync.Map // int VMID → lxcVolumeCleanup
+	lxcDestroying    sync.Map // int VMID → struct{} (one teardown at a time)
 }
 
 // SetStartGate installs the shared host budget before workers start.
@@ -1164,6 +1168,12 @@ func (p *pmox) stopInternal(ctx context.Context, pVM *proxmox.VirtualMachine) er
 // Destroy stops (if needed) and deletes a VM. Idempotent: a missing VM is
 // treated as success.
 func (p *pmox) Destroy(ctx context.Context, vm *VM) error {
+	// A previous LXC delete can have removed the guest config but not its
+	// disks. Resume using the captured identity rather than guessing the
+	// guest type from an ID that may no longer appear in the inventory.
+	if _, ok := p.lxcVolumeCleanup.Load(vm.VMID); ok {
+		return p.destroyLXC(ctx, vm)
+	}
 	guestType, gtErr := p.resolveGuestType(ctx, vm)
 	if gtErr != nil {
 		return gtErr
