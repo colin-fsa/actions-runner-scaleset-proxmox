@@ -649,32 +649,92 @@ func (p *pmox) stopLXC(ctx context.Context, vm *VM) error {
 	return nil
 }
 
-// destroyLXC stops (if running) and purges a container. Idempotent: a
-// missing container is success. purge=1 also drops it from backup /
-// replication / HA configuration; force=1 covers a container that
-// restarted between the stop and the delete.
+// destroyLXC stops and purges the exact container before verifying its own disks.
 func (p *pmox) destroyLXC(ctx context.Context, vm *VM) error {
-	if err := p.stopLXC(ctx, vm); err != nil {
-		p.log.Warn("stop before destroy failed; proceeding to delete anyway", "vmid", vm.VMID, "guest_type", config.GuestTypeLXC, "err", err)
+	if _, busy := p.lxcDestroying.LoadOrStore(vm.VMID, struct{}{}); busy {
+		return fmt.Errorf("ct %d teardown already in progress", vm.VMID)
 	}
+	defer p.lxcDestroying.Delete(vm.VMID)
+
+	record, haveRecord := p.lxcVolumeCleanup.Load(vm.VMID)
+	if haveRecord && record.(lxcVolumeCleanup).node != vm.Node {
+		return fmt.Errorf("ct %d storage cleanup node changed; refusing to continue", vm.VMID)
+	}
+	var cfg map[string]any
+	if err := p.cli.Get(ctx, lxcPath(vm.Node, vm.VMID, "/config"), &cfg); err != nil {
+		if !isNotFound(err) {
+			return fmt.Errorf("read ct config before destroy: %w", classifyProxmoxError(err))
+		}
+		if haveRecord {
+			previous := record.(lxcVolumeCleanup)
+			task := proxmox.NewTask(previous.upid, p.cli)
+			if err := awaitTask(ctx, task, 120); err != nil && (ctx.Err() != nil || task.ExitStatus == "") {
+				return fmt.Errorf("wait for previous ct %d destroy to finish: %w", vm.VMID, err)
+			}
+			return p.verifyLXCVolumesRemoved(ctx, vm, previous)
+		}
+		// Without a pre-delete identity, a VMID alone cannot authorize
+		// removing any storage volume.
+		return nil
+	}
+	if haveRecord {
+		previous := record.(lxcVolumeCleanup)
+		if !sameLXCTeardownIdentity(previous.config, cfg) {
+			return fmt.Errorf("ct %d identity changed after delete submission; refusing to touch it", vm.VMID)
+		}
+		// Do not send another destroy while a previously accepted task may
+		// still be running. Only a proven terminal failure with the same
+		// container still present reopens the normal managed teardown.
+		task := proxmox.NewTask(previous.upid, p.cli)
+		if err := awaitTask(ctx, task, 120); err != nil {
+			if ctx.Err() == nil && task.ExitStatus != "" && task.ExitStatus != "OK" {
+				p.lxcVolumeCleanup.Delete(vm.VMID)
+			}
+			return fmt.Errorf("await previous delete ct %d: %w", vm.VMID, err)
+		}
+		return p.verifyLXCVolumesRemoved(ctx, vm, previous)
+	}
+	if err := p.stopLXC(ctx, vm); err != nil {
+		return fmt.Errorf("stop before destroy ct %d: %w", vm.VMID, err)
+	}
+	volumes := p.captureLXCVolumes(vm, cfg)
 	var upid proxmox.UPID
-	err := p.cli.DeleteWithParams(ctx, lxcPath(vm.Node, vm.VMID, ""), map[string]any{"purge": 1, "force": 1}, &upid)
+	err := p.cli.DeleteWithParams(ctx, lxcPath(vm.Node, vm.VMID, ""), map[string]any{"purge": 1}, &upid)
 	if err != nil {
-		if isNotFound(err) {
+		if isNotFound(err) && len(volumes) == 0 {
 			return nil
 		}
 		return fmt.Errorf("delete ct: %w", errIfProtected(classifyProxmoxError(err), "ct", vm.VMID))
 	}
-	if err := awaitTask(ctx, proxmox.NewTask(upid, p.cli), 120); err != nil {
-		classified := classifyProxmoxError(err)
-		if errors.Is(classified, ErrVMNotFound) {
-			p.recentlyDestroyed.Set(vm.VMID, time.Now(), ttlcache.DefaultTTL)
-			return nil
-		}
-		return fmt.Errorf("await delete ct: %w", errIfProtected(classified, "ct", vm.VMID))
+	if upid == "" {
+		return errors.New("delete ct returned no task ID; outcome unknown")
 	}
-	p.recentlyDestroyed.Set(vm.VMID, time.Now(), ttlcache.DefaultTTL)
-	return nil
+	identity := make(map[string]any, 5)
+	for _, key := range []string{"hostname", "tags", "rootfs", "template", "protection"} {
+		identity[key] = cfg[key]
+	}
+	receipt := lxcVolumeCleanup{node: vm.Node, volumes: volumes, upid: upid, config: identity}
+	if len(volumes) > 0 {
+		p.lxcVolumeCleanup.Store(vm.VMID, receipt)
+	}
+	task := proxmox.NewTask(upid, p.cli)
+	if err := awaitTask(ctx, task, 120); err != nil {
+		if ctx.Err() != nil || task.ExitStatus == "" {
+			return fmt.Errorf("await ct %d destroy outcome: %w", vm.VMID, err)
+		}
+		// A failed task may already have removed the container config. Check
+		// that exact fact before switching to disk verification; if the
+		// original guest remains, let reconciliation retry the normal path.
+		var remaining map[string]any
+		configErr := p.cli.Get(ctx, lxcPath(vm.Node, vm.VMID, "/config"), &remaining)
+		if len(volumes) == 0 || !isNotFound(configErr) {
+			if configErr == nil && sameLXCTeardownIdentity(cfg, remaining) {
+				p.lxcVolumeCleanup.Delete(vm.VMID)
+			}
+			return fmt.Errorf("await delete ct: %w", errIfProtected(classifyProxmoxError(err), "ct", vm.VMID))
+		}
+	}
+	return p.verifyLXCVolumesRemoved(ctx, vm, receipt)
 }
 
 // powerStateLXC returns the container's status. While InjectJITConfig is
