@@ -42,6 +42,7 @@ import (
 	"log/slog"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -217,6 +218,12 @@ type Options struct {
 	// RecoveryDelay pauses host-memory admission after controller startup,
 	// allowing starts submitted by the previous process to settle.
 	RecoveryDelay time.Duration
+
+	// FreezeVolume, when set, is a "storage:snippets/name" volume whose
+	// presence on a node stops every new clone and start there. A host-side
+	// guard creates and removes the file. Host mode only; an unreadable
+	// listing counts as frozen.
+	FreezeVolume string
 
 	// OwnedVMIDs are the VMID spans this orchestrator allocates clones
 	// from — every scale set's range — and OwnerScaleSets are the scale
@@ -401,6 +408,9 @@ type nodeTotals struct {
 	memMissing   bool
 	cpuUsage     float64
 	cpuMissing   bool
+	// frozen is true while Options.FreezeVolume exists on the node, or its
+	// listing could not be read. Always false when the option is unset.
+	frozen bool
 }
 
 // reservation is one outstanding claim.
@@ -904,6 +914,10 @@ func (a *Accountant) fitsWithCreditLocked(snap *snapshot, node string, shape Sha
 	}
 	totals := snap.nodes[node]
 	st := a.stateLocked(snap, node)
+	if totals.frozen {
+		a.logAdmissionDenial(snap, node, "host_frozen", shape, memCredit, vcpuCredit, st)
+		return false
+	}
 	avail := st.AvailableBytes + memCredit
 	// In host_available mode the clone is admitted only when the node's
 	// free RAM covers its request scaled by the overcommit factor (1.0 by
@@ -1431,7 +1445,12 @@ func (a *Accountant) fetch(ctx context.Context) (*snapshot, error) {
 			// per-node status endpoint reports. A failed reading marks the node
 			// as missing so stateLocked fails closed rather than admit blind.
 			totals.memReadAt = a.now()
+			// Read beside the status, not after it: paced starts give the
+			// whole fetch one second.
+			frozen := make(chan bool, 1)
+			go func() { frozen <- a.nodeFrozen(ctx, node) }()
 			st, err := a.nodeLiveStatus(ctx, node)
+			totals.frozen = <-frozen
 			free, ok := st.Memory.AvailableBytes()
 			totals.memAvailable = free
 			totals.memMissing = err != nil || !ok
@@ -1444,6 +1463,29 @@ func (a *Accountant) fetch(ctx context.Context) (*snapshot, error) {
 		snap.nodes[node] = totals
 	}
 	return snap, nil
+}
+
+// nodeFrozen reports whether the freeze volume exists on node. It fails
+// closed: a host too stalled to list a directory must not get new guests.
+func (a *Accountant) nodeFrozen(ctx context.Context, node string) bool {
+	if a.opts.FreezeVolume == "" || !a.isHostMode() {
+		return false
+	}
+	storage, _, _ := strings.Cut(a.opts.FreezeVolume, ":")
+	var vols []struct {
+		VolID string `json:"volid"`
+	}
+	path := "/nodes/" + node + "/storage/" + storage + "/content?content=snippets"
+	if err := a.cli.Get(ctx, path, &vols); err != nil {
+		a.log.Warn("nodecap: freeze volume listing failed; treating node as frozen", "node", node, "err", err)
+		return true
+	}
+	for _, v := range vols {
+		if v.VolID == a.opts.FreezeVolume {
+			return true
+		}
+	}
+	return false
 }
 
 // nodeLiveStatus supplies both admission modes in one API round trip.

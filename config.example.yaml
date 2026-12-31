@@ -321,6 +321,11 @@ pool:
   #   # Fresh Proxmox host accounting is required. Up to 16 GiB per node
   #   # may stop being held for future growth; this is not measured RAM.
   #   # The host reserve, recovery window and boot pacing do not change.
+  #   # host_available only. While this snippet exists on a node, no guest is
+  #   # cloned or started there; running jobs are untouched. For a host-side
+  #   # memory guard to pause launches. An unreadable listing counts as frozen,
+  #   # so the token needs Datastore.Audit on the storage. Off when unset.
+  #   freeze_volume: "local:snippets/proxmox-fleet-freeze"
   #   # Let a queued job reclaim capacity from an idle pool VM. When a
   #   # job's clone cannot be placed anywhere and the node is full of
   #   # idle hot/warm VMs, the oldest idle one (warm before hot) is
