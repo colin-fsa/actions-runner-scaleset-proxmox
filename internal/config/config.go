@@ -1787,6 +1787,11 @@ func (c *Config) resolvePool() error {
 		if !c.Pool.Capacity.Enabled || c.Pool.Capacity.MemoryMode != MemoryModeHostAvailable {
 			return errors.New("pool.capacity.freeze_volume requires host_available capacity admission")
 		}
+		// Eviction destroys idle guests for a claim the freeze then refuses,
+		// so each tick of a freeze would drain another one.
+		if c.Pool.Capacity.EvictIdleForDemand {
+			return errors.New("pool.capacity.freeze_volume cannot be combined with evict_idle_for_demand")
+		}
 	}
 	// GitHub reconciler grace knobs must be strictly positive. Like the
 	// pool durations above, ApplyDefaults substituted defaults for unset

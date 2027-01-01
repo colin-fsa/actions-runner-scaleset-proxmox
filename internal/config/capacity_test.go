@@ -303,6 +303,7 @@ func TestCapacity_FreezeVolume(t *testing.T) {
 		capacityOn + key + `"local:snippets/fleet-freeze"`,
 		hostMode + key + `"/run/fleet-freeze"`,
 		hostMode + key + `"local:snippets/../x"`,
+		hostMode + "\n    evict_idle_for_demand: true" + key + `"local:snippets/fleet-freeze"`,
 	} {
 		_, err = config.Parse(capacityCfg("10", bad, "2", "4096"))
 		require.ErrorContains(t, err, "pool.capacity.freeze_volume")

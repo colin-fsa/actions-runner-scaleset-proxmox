@@ -2803,6 +2803,10 @@ func (m *manager) runClone(profile string, kind store.PoolKind, poweredOn bool, 
 					!row.StartWorkerDeadline.Equal(prep.deadline) || row.Node != prep.node || row.Name != prep.name || row.Profile != prep.profileName {
 					return errStartCapacityDeferred
 				}
+				// The clone may have queued here since before the freeze.
+				if m.nodeFrozen(ctx, prep.node) {
+					return errStartCapacityDeferred
+				}
 				mark()
 				return submit(ctx)
 			})
@@ -2974,6 +2978,7 @@ func (m *manager) prepareClone(profile string, kind store.PoolKind, poweredOn bo
 		// Hot clones still preflight; both paths use fresh paced admission
 		// immediately before any power-on request.
 		node, admitted = m.selectNode(ctx, ps, kind)
+		admitted = admitted && !m.nodeFrozen(ctx, node)
 		if admitted && poweredOn {
 			fits, err := m.cfg.Capacity.Fits(ctx, shapeOf(ps.settings), []string{node})
 			admitted = err == nil && fits[node]

@@ -337,6 +337,9 @@ type Accountant struct {
 	opts Options
 	log  *slog.Logger
 
+	// freezeSeen holds each node's last listed freeze state, to log changes only.
+	freezeSeen sync.Map
+
 	// cache holds the most recent /cluster/resources read. Expired
 	// reads return nil from Get; on miss we singleflight a fetch.
 	cache *ttlcache.Cache[string, *snapshot]
@@ -813,7 +816,7 @@ func (a *Accountant) reserveExistingDetailed(snap *snapshot, node string, shape 
 			totals, known := snap.nodes[node]
 			reserve := a.reserveFor(totals.memBytes)
 			holds, _ := a.holdsAndCreditsLocked(snap, node)
-			if !known || totals.memMissing || a.stale(snap) || a.recoveringLocked() ||
+			if !known || totals.frozen || totals.memMissing || a.stale(snap) || a.recoveringLocked() ||
 				totals.memAvailable <= reserve || (!a.SupportsPacedStart() && holds > totals.memAvailable-reserve) {
 				return nil, false, nil
 			}
@@ -1465,6 +1468,21 @@ func (a *Accountant) fetch(ctx context.Context) (*snapshot, error) {
 	return snap, nil
 }
 
+// Frozen reports whether the freeze volume holds node, for work that spends no
+// guest memory and so never reaches Fits or Reserve. It reads the shared
+// snapshot and fails closed when that is missing or stale.
+func (a *Accountant) Frozen(ctx context.Context, node string) bool {
+	if a.opts.FreezeVolume == "" || !a.isHostMode() {
+		return false
+	}
+	snap, err := a.resources(ctx)
+	if err != nil || a.stale(snap) {
+		return true
+	}
+	totals, known := snap.nodes[node]
+	return !known || totals.frozen
+}
+
 // nodeFrozen reports whether the freeze volume exists on node. It fails
 // closed: a host too stalled to list a directory must not get new guests.
 func (a *Accountant) nodeFrozen(ctx context.Context, node string) bool {
@@ -1480,12 +1498,16 @@ func (a *Accountant) nodeFrozen(ctx context.Context, node string) bool {
 		a.log.Warn("nodecap: freeze volume listing failed; treating node as frozen", "node", node, "err", err)
 		return true
 	}
+	// An empty listing decodes to a non-nil slice. nil means "data": null, which
+	// the client also returns without an error for a 404, 502 or 503 reply.
+	frozen := vols == nil
 	for _, v := range vols {
-		if v.VolID == a.opts.FreezeVolume {
-			return true
-		}
+		frozen = frozen || v.VolID == a.opts.FreezeVolume
 	}
-	return false
+	if was, seen := a.freezeSeen.Swap(node, frozen); frozen != (seen && was.(bool)) {
+		a.log.Warn("nodecap: node freeze changed", "node", node, "frozen", frozen, "volume", a.opts.FreezeVolume)
+	}
+	return frozen
 }
 
 // nodeLiveStatus supplies both admission modes in one API round trip.

@@ -33,6 +33,12 @@ func TestFreezeVolumeStopsAdmission(t *testing.T) {
 			case "error":
 				w.WriteHeader(http.StatusInternalServerError)
 				return
+			case "null":
+				w.WriteHeader(http.StatusBadGateway)
+				writeJSON(w, map[string]any{"data": nil})
+				return
+			case "empty":
+				rows = []map[string]any{}
 			case "present":
 				rows = append(rows, map[string]any{"volid": volume})
 			}
@@ -52,7 +58,7 @@ func TestFreezeVolumeStopsAdmission(t *testing.T) {
 		for i, tc := range []struct {
 			listing string
 			want    bool
-		}{{"absent", true}, {"present", false}, {"error", false}, {"absent", true}} {
+		}{{"absent", true}, {"present", false}, {"error", false}, {"null", false}, {"empty", true}, {"absent", true}} {
 			listing.Store(tc.listing)
 			a, err := New(proxmox.NewClient(srv.URL), opts)
 			require.NoError(t, err)
@@ -65,13 +71,31 @@ func TestFreezeVolumeStopsAdmission(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, tc.want, ok, "paced=%v case %d", paced, i)
+			require.Equal(t, !tc.want, a.Frozen(t.Context(), "pve1"), "paced=%v case %d", paced, i)
 		}
 	}
 
+	// A claim already held for the same guest does not carry a start past the freeze.
+	listing.Store("absent")
+	a, err := New(proxmox.NewClient(srv.URL), Options{Refresh: time.Minute, ReservationTTL: time.Minute, MemoryMode: MemoryModeHostAvailable,
+		ReserveFraction: .15, FreezeVolume: volume, PacedStartLimit: 2, PacedStartInterval: 15 * time.Second, Log: quietLogger()})
+	require.NoError(t, err)
+	created, shape := time.Now(), Shape{MemoryBytes: 10 * gib, VCPUs: 4}
+	claim, ok, err := a.ReserveExistingForPacedStart(t.Context(), "pve1", shape, 10001, created, false)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.True(t, claim.(interface{ BeginStart() bool }).BeginStart())
+	listing.Store("present")
+	a.cache.DeleteAll()
+	_, ok, err = a.ReserveExistingForPacedStart(t.Context(), "pve1", shape, 10001, created, false)
+	require.NoError(t, err)
+	require.False(t, ok)
+
 	reads.Store(0)
-	a, err := New(proxmox.NewClient(srv.URL), Options{Refresh: time.Minute, MemoryMode: MemoryModeHostAvailable, Log: quietLogger()})
+	a, err = New(proxmox.NewClient(srv.URL), Options{Refresh: time.Minute, MemoryMode: MemoryModeHostAvailable, Log: quietLogger()})
 	require.NoError(t, err)
 	_, err = a.Snapshot(t.Context())
 	require.NoError(t, err)
+	require.False(t, a.Frozen(t.Context(), "pve1"))
 	require.Zero(t, reads.Load())
 }
