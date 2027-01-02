@@ -28,7 +28,7 @@ func TestFreezeVolumeStopsAdmission(t *testing.T) {
 		case "/nodes/pve1/storage/local/content":
 			reads.Add(1)
 			require.Equal(t, "snippets", r.URL.Query().Get("content"))
-			rows := []map[string]any{{"volid": "local:snippets/other"}}
+			rows := []map[string]any{{"volid": "local:snippets/other"}, {"volid": volume}}
 			switch listing.Load() {
 			case "error":
 				w.WriteHeader(http.StatusInternalServerError)
@@ -38,9 +38,9 @@ func TestFreezeVolumeStopsAdmission(t *testing.T) {
 				writeJSON(w, map[string]any{"data": nil})
 				return
 			case "empty":
-				rows = []map[string]any{}
-			case "present":
-				rows = append(rows, map[string]any{"volid": volume})
+				rows = rows[:0]
+			case "absent":
+				rows = rows[:1]
 			}
 			writeJSON(w, map[string]any{"data": rows})
 		default:
