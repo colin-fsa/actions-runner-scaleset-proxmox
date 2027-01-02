@@ -291,3 +291,21 @@ func TestCapacity_WindowsOnlineSettleIsOptIn(t *testing.T) {
 		require.ErrorContains(t, err, "pool.capacity.windows_online_settle_after")
 	}
 }
+
+func TestCapacity_FreezeVolume(t *testing.T) {
+	t.Parallel()
+	const key = "\n    freeze_volume: "
+	hostMode := capacityOn + "\n    memory_mode: host_available"
+	cfg, err := config.Parse(capacityCfg("10", hostMode+key+`"local:snippets/fleet-freeze"`, "2", "4096"))
+	require.NoError(t, err)
+	require.Equal(t, "local:snippets/fleet-freeze", cfg.Pool.Capacity.FreezeVolume)
+	for _, bad := range []string{
+		capacityOn + key + `"local:snippets/fleet-freeze"`,
+		hostMode + key + `"/run/fleet-freeze"`,
+		hostMode + key + `"local:snippets/../x"`,
+		hostMode + "\n    evict_idle_for_demand: true" + key + `"local:snippets/fleet-freeze"`,
+	} {
+		_, err = config.Parse(capacityCfg("10", bad, "2", "4096"))
+		require.ErrorContains(t, err, "pool.capacity.freeze_volume")
+	}
+}

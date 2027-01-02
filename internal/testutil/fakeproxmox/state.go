@@ -18,7 +18,8 @@ type vmRecord struct {
 	Tags      string // semicolon-joined, sorted, deduped
 	Template  bool
 	Running   bool
-	StartedAt time.Time // wall-clock start so guest-agent delay can be enforced
+	StartedAt time.Time // wall-clock start: guest-agent delay and reported uptime
+	PID       int64     // process of the current boot; a new start gets a new one
 	Config    map[string]any
 
 	// Snapshots holds the VM's snapshot names in creation order.
@@ -73,6 +74,7 @@ type store struct {
 	vms       map[int]*vmRecord // keyed by vmid
 	tasks     map[string]*taskRecord
 	nextTask  uint64
+	lastPID   int64
 	taskDur   time.Duration
 	agentWait time.Duration
 	faults    []Fault
@@ -156,15 +158,19 @@ type VMSnapshot struct {
 func (s *store) seedVM(node string, vmid int, name string, template, running bool, tags []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.vms[vmid] = &vmRecord{
+	v := &vmRecord{
 		VMID:     vmid,
 		Node:     node,
 		Name:     name,
 		Tags:     joinTags(tags),
 		Template: template,
-		Running:  running,
 		Config:   map[string]any{},
 	}
+	if running {
+		s.powerOnLocked(v)
+		v.StartedAt = v.StartedAt.Add(-time.Hour) // it was there before the test
+	}
+	s.vms[vmid] = v
 }
 
 // findVM returns (record, ok). The caller must hold s.mu.
@@ -207,18 +213,31 @@ func (s *store) cloneVMLocked(templateVMID, newVMID int, targetNode, name string
 	return v, s.newTaskLocked(targetNode, "qmclone", fmt.Sprintf("%d", newVMID)), nil
 }
 
+// powerOnLocked marks v running under a new process identity. Caller must
+// hold s.mu.
+func (s *store) powerOnLocked(v *vmRecord) {
+	s.lastPID++
+	v.Running, v.StartedAt, v.PID = true, time.Now(), s.lastPID
+}
+
 // newTaskLocked allocates a task record with a monotonic UPID and stamps
 // the configured duration. Caller must hold s.mu.
 func (s *store) newTaskLocked(node, kind, id string) *taskRecord {
+	return s.newTaskAtLocked(node, kind, id, time.Now())
+}
+
+// newTaskAtLocked is newTaskLocked with an explicit start. As in PVE, the
+// UPID carries the start time in hex. Caller must hold s.mu.
+func (s *store) newTaskAtLocked(node, kind, id string, startedAt time.Time) *taskRecord {
 	s.nextTask++
-	upid := fmt.Sprintf("UPID:%s:%08X:00000001:5F3D0000:%s:%s:scaleset@pve!automation:",
-		node, s.nextTask, kind, id)
+	upid := fmt.Sprintf("UPID:%s:%08X:00000001:%08X:%s:%s:%s:",
+		node, s.nextTask, startedAt.Unix(), kind, id, TaskOwner)
 	t := &taskRecord{
 		UPID:      upid,
 		Node:      node,
 		Type:      kind,
 		ID:        id,
-		StartedAt: time.Now(),
+		StartedAt: startedAt,
 		Duration:  s.taskDur,
 	}
 	s.tasks[upid] = t

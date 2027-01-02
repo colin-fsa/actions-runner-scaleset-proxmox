@@ -641,6 +641,7 @@ func buildCapacityAccountant(cfg *config.Config, prov provisioner.Provisioner, l
 		ReservationTTL:           cfg.Pool.CloneInflightGrace.D(),
 		WindowsOnlineSettleAfter: cc.WindowsOnlineSettleAfter.D(),
 		WindowsOnlineFreshness:   2 * cfg.GitHub.PollInterval.D(),
+		FreezeVolume:             cc.FreezeVolume,
 		// How the accountant recognises our own guests, which count even
 		// when powered off — the warm tier is stopped by design — while
 		// foreign guests count only while they actually hold memory.

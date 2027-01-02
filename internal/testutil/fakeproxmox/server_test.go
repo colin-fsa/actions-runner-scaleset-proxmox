@@ -337,3 +337,55 @@ func TestServer_SnapshotLifecycle(t *testing.T) {
 	require.Equal(t, 1, vm.SnapshotCreates)
 	require.Equal(t, 1, vm.Rollbacks)
 }
+
+// The controller's startup proof and paced starts rely on these details of the
+// real API: task source and time filters, UPID start times, and a process
+// identity that changes with every boot.
+func TestServer_TaskHistoryAndBootIdentity(t *testing.T) {
+	t.Parallel()
+	srv := fakeproxmox.New(t, fakeproxmox.Options{TaskDuration: 300 * time.Millisecond})
+	old := time.Now().Add(-time.Hour)
+	srv.SeedArchivedTask("pve1", "qmdestroy", "150", old)
+	srv.SeedVM("pve1", 150, "guest", false, nil)
+	tasks := func(query string) []any {
+		_, env, raw := do(t, srv, http.MethodGet, "/nodes/pve1/tasks?userfilter=scaleset%40pve&"+query, nil)
+		rows, ok := env["data"].([]any)
+		require.True(t, ok, raw)
+		return rows
+	}
+	current := func() map[string]any {
+		_, env, _ := do(t, srv, http.MethodGet, "/nodes/pve1/qemu/150/status/current", nil)
+		return env["data"].(map[string]any)
+	}
+	require.NotContains(t, current(), "pid")
+	require.Empty(t, tasks("source=active"))
+
+	_, env, _ := do(t, srv, http.MethodPost, "/nodes/pve1/qemu/150/status/start", nil)
+	upid := env["data"].(string)
+	active := tasks("source=active")
+	require.Len(t, active, 1)
+	row := active[0].(map[string]any)
+	require.Equal(t, "RUNNING", row["status"])
+	require.NotContains(t, row, "endtime")
+	require.Equal(t, fakeproxmox.TaskOwner, row["user"])
+	require.Equal(t, fmt.Sprintf("%08X", int64(row["starttime"].(float64))), strings.Split(upid, ":")[4])
+	require.Len(t, tasks("source=archive"), 1, "a running task is not archived yet")
+
+	require.Eventually(t, func() bool { return len(tasks("source=active")) == 0 }, 5*time.Second, 20*time.Millisecond)
+	archive := tasks("source=archive")
+	require.Len(t, archive, 2)
+	require.Equal(t, upid, archive[0].(map[string]any)["upid"], "latest first")
+	require.Equal(t, "OK", archive[0].(map[string]any)["status"])
+	require.Equal(t, "scaleset@pve", archive[0].(map[string]any)["user"])
+	cutoff := old.Add(time.Minute).Unix()
+	require.Len(t, tasks(fmt.Sprintf("source=archive&until=%d", cutoff)), 1)
+	require.Len(t, tasks(fmt.Sprintf("source=archive&since=%d", cutoff)), 1)
+	require.Len(t, tasks("source=archive&limit=1"), 1)
+	_, env, _ = do(t, srv, http.MethodGet, "/nodes/pve1/tasks?userfilter=other%40pve", nil)
+	require.Empty(t, env["data"])
+
+	first := current()["pid"]
+	do(t, srv, http.MethodPost, "/nodes/pve1/qemu/150/status/stop", nil)
+	do(t, srv, http.MethodPost, "/nodes/pve1/qemu/150/status/start", nil)
+	require.NotEqual(t, first, current()["pid"])
+}

@@ -27,6 +27,14 @@ func (m *manager) pacedStartAdmitter() pacedStartAdmitter {
 	return a
 }
 
+// nodeFrozen covers clones that skip or have already passed memory admission.
+func (m *manager) nodeFrozen(ctx context.Context, node string) bool {
+	a, ok := m.cfg.Capacity.(interface {
+		Frozen(context.Context, string) bool
+	})
+	return ok && a.Frozen(ctx, node)
+}
+
 func (m *manager) currentBootWorker(row *store.VM) bool {
 	current, err := m.store.Get(row.VMID)
 	return err == nil && current.State == store.StateBooting && current.CreatedAt.Equal(row.CreatedAt) &&

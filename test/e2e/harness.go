@@ -416,7 +416,11 @@ func Start(t testing.TB, opts Options) *Harness {
 	}
 	t.Cleanup(func() { h.Stop(t) })
 
-	h.WaitReady(t, 30*time.Second)
+	ready := 30 * time.Second
+	if opts.Capacity != nil && opts.Capacity.MemoryMode == "host_available" {
+		ready = time.Minute // startup recovery alone takes about 20s
+	}
+	h.WaitReady(t, ready)
 	return h
 }
 
@@ -660,6 +664,14 @@ pool:
   recycle_mode: {{.RecycleMode}}
 {{- end }}
 {{- if .Capacity }}
+{{- if eq .Capacity.MemoryMode "host_available" }}
+  # As in production, host_available needs pacing to launch anything. Paced
+  # admission compares measured free RAM with the reserve, so starts in the
+  # same window can share one reading and overshoot by design. One start per
+  # window, longer than the 1s a reading stays valid, keeps the bound exact.
+  boots_per_node: 1
+  boot_start_interval: 2s
+{{- end }}
   capacity:
     enabled: true
     refresh_interval: 100ms

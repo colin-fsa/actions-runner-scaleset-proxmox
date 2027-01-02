@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/testutil/fakegithub"
 	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/testutil/fakeproxmox"
 )
 
@@ -309,6 +310,9 @@ func TestE2E_CapacityAdmission_HostAvailablePlansAgainstFreeMemory(t *testing.T)
 		fp.SetNodeCapacity("pve1", 32*gib, 16)
 		fp.SeedVM("pve1", 500, "someone-elses-database", true, nil)
 		require.NoError(t, fp.SetVMConfig(500, "memory", 8*1024))
+		// The controller launches nothing until it has found one of its own
+		// finished tasks in the archive, which proves it can see its history.
+		fp.SeedArchivedTask("pve1", "qmdestroy", "10900", time.Now().Add(-time.Hour))
 		return Start(t, Options{
 			FakeProxmox:          fp,
 			HotSize:              hot,
@@ -332,16 +336,32 @@ func TestE2E_CapacityAdmission_HostAvailablePlansAgainstFreeMemory(t *testing.T)
 		}
 		return count, mb
 	}
+	// requireRefusal waits until the VM that does not fit has been tried and
+	// refused, then holds past two pacing windows so a late one would show.
+	requireRefusal := func(t *testing.T, h *Harness) {
+		before := h.MetricValue(t, "scaleset_clone_deferred_capacity_total")
+		require.Eventually(t, func() bool {
+			return h.MetricValue(t, "scaleset_clone_deferred_capacity_total") > before
+		}, 20*time.Second, 200*time.Millisecond, "the sixth VM was never tried and refused")
+		time.Sleep(5 * time.Second)
+	}
 
 	t.Run("running guests stop at live free minus the reserve", func(t *testing.T) {
 		t.Parallel()
-		h := setup(t, 6, 0)
+		h := setup(t, 5, 0)
 		require.Eventually(t, func() bool {
 			_, mb := ownedRunning(h)
 			return mb >= 20*1024
 		}, 20*time.Second, 200*time.Millisecond,
 			"the hot pool should fill the 20 GiB of live free RAM down to the reserve")
-		time.Sleep(2 * time.Second)
+		require.Eventually(t, func() bool {
+			return h.MetricValue(t, "scaleset_node_memory_committed_bytes", formatLabel("node", "pve1")) == 28*gib
+		}, 5*time.Second, 50*time.Millisecond, "the controller's own reading must show the node full")
+		// A job now takes one of the five, so the pool wants a sixth VM while
+		// live free RAM is down to the reserve.
+		h.GitHub.SetStatistics(fakegithub.Statistics{TotalAssignedJobs: 1})
+		require.NoError(t, h.GitHub.PostJobAssigned())
+		requireRefusal(t, h)
 
 		count, mb := ownedRunning(h)
 		require.Equal(t, 20*1024, mb,
@@ -356,6 +376,22 @@ func TestE2E_CapacityAdmission_HostAvailablePlansAgainstFreeMemory(t *testing.T)
 			"the clone that exceeds the live free pool must be counted")
 	})
 
+	// Wanting six at once admits every clone on the first reading, because
+	// paced clones do not charge each other for RAM. Only the start is
+	// measured again, so the sixth VM may exist but must not power on.
+	t.Run("a burst past the live free pool stays powered off", func(t *testing.T) {
+		t.Parallel()
+		h := setup(t, 6, 0)
+		require.Eventually(t, func() bool {
+			_, mb := ownedRunning(h)
+			return mb >= 20*1024
+		}, 20*time.Second, 200*time.Millisecond, "five guests fit and must start")
+		requireRefusal(t, h)
+
+		count, mb := ownedRunning(h)
+		require.Equal(t, 5, count, "the sixth start must wait for free RAM; saw %d MiB running", mb)
+	})
+
 	t.Run("stopped warm VMs spend no live RAM", func(t *testing.T) {
 		t.Parallel()
 		// The old assumption was that the warm tier is capped by live free
@@ -365,14 +401,22 @@ func TestE2E_CapacityAdmission_HostAvailablePlansAgainstFreeMemory(t *testing.T)
 		h := setup(t, 0, 6)
 		// Settle on exactly the warm size. The warm fill can briefly clone
 		// past it and drain the surplus (it does so with admission off
-		// too), so the check is the settled state, held for a while.
+		// too): at worst the whole fill is dispatched twice, which takes
+		// about 24s at one clone per pacing window. So the check is the
+		// settled state, held for longer than a window.
+		var settled time.Time
 		require.Eventually(t, func() bool {
 			count, _ := ownedAllocationMB(t, h)
-			return count == 6 &&
-				h.MetricValue(t, "scaleset_pool_size", formatLabel("state", "warm")) == 6
-		}, 20*time.Second, 200*time.Millisecond,
+			if count != 6 || h.MetricValue(t, "scaleset_pool_size", formatLabel("state", "warm")) != 6 {
+				settled = time.Time{}
+				return false
+			}
+			if settled.IsZero() {
+				settled = time.Now()
+			}
+			return time.Since(settled) >= 5*time.Second
+		}, 50*time.Second, 200*time.Millisecond,
 			"the warm tier fills to its size although 24 GiB of stopped VMs exceeds the 20 GiB admissible")
-		time.Sleep(2 * time.Second)
 
 		count, mb := ownedAllocationMB(t, h)
 		require.Equal(t, 6, count, "warm_size bounds the stopped tier; saw %d VMs (%d MiB)", count, mb)

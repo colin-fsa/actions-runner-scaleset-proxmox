@@ -768,7 +768,13 @@ type CapacityConfig struct {
 
 	// WindowsOnlineSettleAfter is opt-in. See config.example.yaml.
 	WindowsOnlineSettleAfter Duration `yaml:"windows_online_settle_after"`
+
+	// FreezeVolume names a "storage:snippets/name" volume that stops new
+	// clones and starts while it exists. Opt-in. See config.example.yaml.
+	FreezeVolume string `yaml:"freeze_volume"`
 }
+
+var freezeVolumeRE = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9._-]*:snippets/[A-Za-z0-9._-]+$`)
 
 // ProfileConfig defines a runner profile — a named bundle of hardware
 // shape and per-pool sizing that the scaler routes labelled jobs to.
@@ -1772,6 +1778,19 @@ func (c *Config) resolvePool() error {
 		}
 		if !c.Pool.Capacity.Enabled || c.Pool.Capacity.MemoryMode != MemoryModeHostAvailable {
 			return errors.New("pool.capacity.windows_online_settle_after requires host_available capacity admission")
+		}
+	}
+	if v := c.Pool.Capacity.FreezeVolume; v != "" {
+		if !freezeVolumeRE.MatchString(v) {
+			return fmt.Errorf("pool.capacity.freeze_volume: %q is not of the form storage:snippets/name", v)
+		}
+		if !c.Pool.Capacity.Enabled || c.Pool.Capacity.MemoryMode != MemoryModeHostAvailable {
+			return errors.New("pool.capacity.freeze_volume requires host_available capacity admission")
+		}
+		// Eviction destroys idle guests for a claim the freeze then refuses,
+		// so each tick of a freeze would drain another one.
+		if c.Pool.Capacity.EvictIdleForDemand {
+			return errors.New("pool.capacity.freeze_volume cannot be combined with evict_idle_for_demand")
 		}
 	}
 	// GitHub reconciler grace knobs must be strictly positive. Like the
