@@ -324,8 +324,9 @@ pool:
   #   # host_available only. While this snippet exists on a node, no guest is
   #   # cloned or started there; running jobs are untouched. For a host-side
   #   # memory guard to pause launches. An unreadable listing counts as frozen.
-  #   # The token needs Datastore.AllocateSpace on the storage: with less,
-  #   # Proxmox omits snippets from the listing and the freeze is never seen.
+  #   # The token needs Datastore.Allocate on the storage (AllocateSpace is not
+  #   # enough) and the storage must have the snippets content type. Without
+  #   # either, Proxmox returns an empty listing and the freeze is never seen.
   #   # Not allowed with evict_idle_for_demand. Off when unset.
   #   freeze_volume: "local:snippets/proxmox-fleet-freeze"
   #   # Let a queued job reclaim capacity from an idle pool VM. When a

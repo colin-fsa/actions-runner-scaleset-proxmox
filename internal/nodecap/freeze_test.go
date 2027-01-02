@@ -91,6 +91,14 @@ func TestFreezeVolumeStopsAdmission(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ok)
 
+	// The same accountant admits again once the file is gone.
+	listing.Store("absent")
+	a.cache.DeleteAll()
+	require.False(t, a.Frozen(t.Context(), "pve1"))
+	_, ok, err = a.ReserveExistingForPacedStart(t.Context(), "pve1", shape, 10001, created, false)
+	require.NoError(t, err)
+	require.True(t, ok)
+
 	reads.Store(0)
 	a, err = New(proxmox.NewClient(srv.URL), Options{Refresh: time.Minute, MemoryMode: MemoryModeHostAvailable, Log: quietLogger()})
 	require.NoError(t, err)
