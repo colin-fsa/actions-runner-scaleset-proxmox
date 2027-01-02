@@ -3314,19 +3314,19 @@ func TestProfiles_AdoptRoutesByProfileTag(t *testing.T) {
 	t.Parallel()
 	st := newTestStore(t)
 
-	// Provisioner reports two VMs with explicit profile tags.
+	// Two VMs carry current profile tags; two carry one that was removed.
 	fp := &fakeProv{
 		listOwnedRet: []*provisioner.VM{
 			{VMID: 30001, Node: "pve1", Name: "gh-runner-x64-1", Profile: "linux-x64"},
 			{VMID: 30002, Node: "pve2", Name: "gh-runner-gpu-1", Profile: "gpu"},
-			// A third VM with an UNKNOWN profile — Adopt should route
-			// it to the default and log a warning, NOT drop it.
 			{VMID: 30003, Node: "pve1", Name: "gh-runner-orphan-1", Profile: "retired-profile"},
+			{VMID: 30004, Node: "pve1", Name: "gh-runner-orphan-2", Profile: "retired-profile"},
 		},
 		powerStateBy: map[int]string{
 			30001: "stopped", // → Warm
 			30002: "running", // → Hot
-			30003: "running", // → Hot
+			30003: "running", // idle → destroyed
+			30004: "running", // busy → kept
 		},
 	}
 
@@ -3335,6 +3335,9 @@ func TestProfiles_AdoptRoutesByProfileTag(t *testing.T) {
 		Profiles: []ProfileSettings{
 			{Name: "linux-x64", HotSize: 0, WarmSize: 0, MaxConcurrentRunners: 5, BootMaxAttempts: 3},
 			{Name: "gpu", HotSize: 0, WarmSize: 0, MaxConcurrentRunners: 2, BootMaxAttempts: 3},
+		},
+		RunnerLister: func(context.Context) (map[string]RunnerInfo, error) {
+			return map[string]RunnerInfo{"gh-runner-orphan-2": {ID: 77, Online: true, Busy: true}}, nil
 		},
 	})
 
@@ -3350,11 +3353,20 @@ func TestProfiles_AdoptRoutesByProfileTag(t *testing.T) {
 	require.Equal(t, "gpu", gpu.Profile)
 	require.Equal(t, store.StateHot, gpu.State)
 
-	// Unknown profile falls back to the manager's default (first
-	// declared) profile — linux-x64 here.
-	orphan, err := st.Get(30003)
+	// No profile can use an idle VM of a removed one, so it is destroyed. A
+	// busy one is kept for its job, under the default (first declared) profile.
+	mgr.wg.Wait()
+	_, err = st.Get(30003)
+	require.ErrorIs(t, err, store.ErrNotFound)
+	busy, err := st.Get(30004)
 	require.NoError(t, err)
-	require.Equal(t, "linux-x64", orphan.Profile)
+	require.Equal(t, "linux-x64", busy.Profile)
+	require.Equal(t, store.StateRunning, busy.State)
+	require.Equal(t, int64(77), busy.RunnerID)
+	require.True(t, busy.AdoptionProtected)
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	require.Equal(t, []int{30003}, fp.destroys)
 }
 
 // ---------------------------------------------------------------------------

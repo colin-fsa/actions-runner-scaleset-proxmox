@@ -9,12 +9,14 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
+	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/nodecap"
 	"github.com/jeffresc/actions-runner-scaleset-proxmox/internal/store"
 )
 
 // Warm-to-hot promotion starts a powered-off VM, which spends host memory
 // exactly like a clone. These tests pin that it passes the same capacity
-// gate, and that its claim is rolled back on every failure path.
+// gate, and that its claim is rolled back on every failure path before the
+// start request is sent.
 
 func promotionManager(t *testing.T, adm *fakeAdmitter, prov *fakeProv) (*manager, *store.Store) {
 	t.Helper()
@@ -87,19 +89,64 @@ func TestPromote_SharedAcrossProfiles(t *testing.T) {
 	require.Equal(t, store.StateWarm, stateOf(t, st, 10003), "the second Windows VM did not fit")
 }
 
-// TestPromote_StartFailureReleasesClaim: a VM that never started never
-// consumed its memory, so the claim goes straight back.
-func TestPromote_StartFailureReleasesClaim(t *testing.T) {
+// TestPromote_FailedStartKeepsClaimUntilDestroyed: once the start request is
+// sent, an error does not prove the VM stayed off, so its memory stays claimed
+// until the VM is confirmed destroyed.
+func TestPromote_FailedStartKeepsClaimUntilDestroyed(t *testing.T) {
+	t.Parallel()
+	adm := &destroyCaptureAdmitter{fakeAdmitter: newFakeAdmitter(map[string]uint64{"pve1": 16 * gib})}
+	prov := &fakeProv{startErr: errors.New("qmstart failed")}
+	st := newTestStore(t)
+	m := newTestManager(t, st, prov, Config{
+		Capacity: adm,
+		Profiles: []ProfileSettings{{Name: "linux", MemoryMB: 10240, CPUCores: 6, MaxConcurrentRunners: 25, BootMaxAttempts: 3}},
+	})
+	seedWarmRow(t, st, 10001, "linux")
+	heldAtDestroy := uint64(0)
+	prov.onDestroy = func() { heldAtDestroy = 16*gib - adm.snapshotFree("pve1") }
+
+	m.promoteN(context.Background(), "linux", 1)
+	m.wg.Wait()
+
+	require.Equal(t, []int{10001}, prov.starts)
+	require.Equal(t, []int{10001}, prov.destroys, "the VM is replaced")
+	require.Equal(t, uint64(10*gib), heldAtDestroy, "the claim outlives the failed start")
+	require.Zero(t, adm.fakeAdmitter.released, "the boot worker never hands it back itself")
+	require.Equal(t, 1, adm.released, "the confirmed destroy does")
+	_, err := st.Get(10001)
+	require.ErrorIs(t, err, store.ErrNotFound)
+}
+
+// expiredClaimAdmitter hands out claims that can no longer begin a start.
+type expiredClaimAdmitter struct{ *fakeAdmitter }
+
+type expiredClaim struct{ nodecap.Reservation }
+
+func (expiredClaim) BeginStart() bool { return false }
+
+func (a expiredClaimAdmitter) ReserveExisting(ctx context.Context, node string, shape nodecap.Shape, vmid int) (nodecap.Reservation, bool, error) {
+	r, ok, err := a.fakeAdmitter.ReserveExisting(ctx, node, shape, vmid)
+	return expiredClaim{r}, ok, err
+}
+
+// TestPromote_FailureBeforeStartReleasesClaim: with no start request sent, the
+// VM cannot have consumed its memory, so the claim goes straight back.
+func TestPromote_FailureBeforeStartReleasesClaim(t *testing.T) {
 	t.Parallel()
 	adm := newFakeAdmitter(map[string]uint64{"pve1": 16 * gib})
-	prov := &fakeProv{startErr: errors.New("qmstart failed")}
-	m, st := promotionManager(t, adm, prov)
+	prov := &fakeProv{}
+	st := newTestStore(t)
+	m := newTestManager(t, st, prov, Config{
+		Capacity: expiredClaimAdmitter{adm},
+		Profiles: []ProfileSettings{{Name: "linux", MemoryMB: 10240, CPUCores: 6, MaxConcurrentRunners: 25, BootMaxAttempts: 3}},
+	})
 	seedWarmRow(t, st, 10001, "linux")
 
 	m.promoteN(context.Background(), "linux", 1)
 	m.wg.Wait()
 
-	require.Equal(t, uint64(16*gib), adm.snapshotFree("pve1"), "a failed start hands its capacity back")
+	require.Empty(t, prov.starts)
+	require.Equal(t, uint64(16*gib), adm.snapshotFree("pve1"))
 	require.Equal(t, 1, adm.released)
 }
 
