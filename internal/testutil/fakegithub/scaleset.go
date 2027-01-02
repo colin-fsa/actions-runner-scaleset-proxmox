@@ -705,6 +705,16 @@ type Statistics struct {
 	TotalIdleRunners       int
 }
 
+// PostJobAssigned tells the listener about a newly queued job. Raise
+// TotalAssignedJobs with SetStatistics first: the message carries the
+// statistics, which are what the listener scales on. Panics in
+// multi-scaleset configs.
+func (s *Server) PostJobAssigned() error {
+	return s.postMessage(s.onlyEntry("PostJobAssigned"), "JobAssigned", map[string]any{
+		"messageType": "JobAssigned",
+	})
+}
+
 // PostJobStarted enqueues a JobStarted message on the single
 // configured scaleset's session. Panics in multi-scaleset configs;
 // use PostJobStartedFor.

@@ -3,10 +3,10 @@
 // in-process end-to-end testing. It implements the subset of the API
 // the orchestrator actually depends on:
 //
-//   - cluster discovery: /version, /nodes, /nodes/{node}/status
+//   - cluster discovery: /version, /nodes, /nodes/{node}/{status,time}
 //   - VM lifecycle: /nodes/{node}/qemu, .../clone, .../config,
 //     .../status/{start,stop,shutdown,current}, DELETE
-//   - task model: /nodes/{node}/tasks/{upid}/status
+//   - task model: /nodes/{node}/tasks, /nodes/{node}/tasks/{upid}/status
 //   - qemu-guest-agent: get-osinfo, file-write, file-read, exec,
 //     exec-status
 //
@@ -21,8 +21,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,6 +82,12 @@ type NodeCapacity struct {
 // Large enough that no pre-existing test can exhaust it.
 var DefaultNodeCapacity = NodeCapacity{MemoryBytes: 64 * 1024 * 1024 * 1024, CPUs: 32}
 
+// TaskOwner is the API token every task is attributed to.
+const TaskOwner = "scaleset@pve!automation"
+
+// bootUptime is the host uptime the fake starts from.
+const bootUptime = 12345 * time.Second
+
 // DefaultGuestMemoryMB is the memory a VM reports when its config
 // carries no explicit `memory` key — mirroring PVE, where a VM created
 // without one gets the qemu-server default.
@@ -91,8 +99,9 @@ type Server struct {
 	agentCallsMu sync.Mutex
 	agentCalls   []AgentCall
 	*httptest.Server
-	store *store
-	opts  Options
+	store   *store
+	opts    Options
+	started time.Time
 }
 
 // New starts a fake Proxmox API server. The caller is responsible for
@@ -120,7 +129,7 @@ func New(t testing.TB, opts Options) *Server {
 		agentWait: opts.GuestAgentDelay,
 	}
 
-	s := &Server{store: st, opts: opts}
+	s := &Server{store: st, opts: opts, started: time.Now()}
 	// TLS-backed: the production config now refuses non-https Proxmox
 	// endpoints (the API token traverses every request as a header).
 	// Callers point their orchestrator config at this URL with
@@ -146,6 +155,14 @@ func New(t testing.TB, opts Options) *Server {
 // etc.).
 func (s *Server) SeedVM(node string, vmid int, name string, running bool, tags []string) {
 	s.store.seedVM(node, vmid, name, false, running, tags)
+}
+
+// SeedArchivedTask records a task TaskOwner ran successfully before the test
+// began, as an earlier run of the same controller would have left behind.
+func (s *Server) SeedArchivedTask(node, kind, id string, startedAt time.Time) {
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	s.store.newTaskAtLocked(node, kind, id, startedAt)
 }
 
 // SetNodeCapacity overrides a node's physical resource envelope,
@@ -234,6 +251,7 @@ func (s *Server) routes() http.Handler {
 	r.Get("/cluster/resources", s.handleClusterResources)
 	r.Get("/nodes", s.handleListNodes)
 	r.Get("/nodes/{node}/status", s.handleNodeStatus)
+	r.Get("/nodes/{node}/time", s.handleNodeTime)
 	r.Get("/nodes/{node}/qemu", s.handleListVMs)
 	// The fake models QEMU guests only; the container index is always
 	// empty so the provisioner's ListOwnedVMs (which lists both kinds)
@@ -264,6 +282,7 @@ func (s *Server) routes() http.Handler {
 	r.Get("/nodes/{node}/qemu/{vmid}/firewall/options", s.handleFirewallOptionsGet)
 	r.Delete("/nodes/{node}/qemu/{vmid}", s.handleDestroy)
 
+	r.Get("/nodes/{node}/tasks", s.handleListTasks)
 	r.Get("/nodes/{node}/tasks/{upid}/status", s.handleTaskStatus)
 
 	r.Get("/nodes/{node}/qemu/{vmid}/agent/get-osinfo", s.handleAgentGetOSInfo)
@@ -439,7 +458,7 @@ func (s *Server) handleNodeStatus(w http.ResponseWriter, r *http.Request) {
 		free = total
 	}
 	writeData(w, map[string]any{
-		"uptime": 12345,
+		"uptime": int64((bootUptime + time.Since(s.started)).Seconds()),
 		"cpu":    s.opts.NodeCPUUsage,
 		"memory": map[string]any{
 			"free":  free,
@@ -448,6 +467,11 @@ func (s *Server) handleNodeStatus(w http.ResponseWriter, r *http.Request) {
 		},
 		"swap": map[string]any{"free": 0, "total": 0, "used": 0},
 	})
+}
+
+func (s *Server) handleNodeTime(w http.ResponseWriter, _ *http.Request) {
+	now := time.Now().Unix()
+	writeData(w, map[string]any{"time": now, "localtime": now, "timezone": "UTC"})
 }
 
 func (s *Server) knownNode(name string) bool {
@@ -531,7 +555,10 @@ func (s *Server) handleVMStatus(w http.ResponseWriter, r *http.Request) {
 				chi.URLParam(r, "node"), vmid))
 		return
 	}
-	writeData(w, vmJSON(v))
+	// Only the single-guest status carries the HA state; the list does not.
+	out := vmJSON(v)
+	out["ha"] = map[string]any{"managed": 0}
+	writeData(w, out)
 }
 
 func (s *Server) handleClone(w http.ResponseWriter, r *http.Request) {
@@ -642,8 +669,7 @@ func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("VM %d is already running", vmid))
 		return
 	}
-	v.Running = true
-	v.StartedAt = time.Now()
+	s.store.powerOnLocked(v)
 	if !v.EverStarted {
 		// Freeze the firewall state observed at the VM's first-ever
 		// start: the orchestrator's contract is "sandbox active before
@@ -999,6 +1025,84 @@ func (s *Server) handleDestroy(w http.ResponseWriter, r *http.Request) {
 // Task handler
 // ---------------------------------------------------------------------------
 
+// taskExitLocked is the exit status of a completed task. Caller must hold
+// s.store.mu.
+//
+// FaultTaskFails: the task completes (per its normal duration) but with a
+// failure exit status, modelling real Proxmox tasks that finish with
+// "TASK ERROR: ...". Matched by the affected VMID (taskRecord.ID) and,
+// optionally, the task type. This drives the orchestrator's
+// failure-classification path for failed (not hung) tasks.
+func (s *Server) taskExitLocked(t *taskRecord) string {
+	taskVMID, _ := strconv.Atoi(t.ID)
+	if f, ok := s.store.matchFaultLocked(FaultTaskFails, taskVMID); ok && (f.TaskType == "" || f.TaskType == t.Type) {
+		return "TASK ERROR: injected " + t.Type + " failure"
+	}
+	return "OK"
+}
+
+// handleListTasks models GET /nodes/{node}/tasks as PVE implements it: since
+// and until compare the START time, "user" loses its token suffix before
+// userfilter sees it, and the archive lists the latest finished task first. A
+// running task is only in the active list. PVE also keeps finished tasks there
+// until it archives them; the fake archives at once.
+func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
+	node, q := chi.URLParam(r, "node"), r.URL.Query()
+	source := q.Get("source")
+	if source == "" {
+		source = "archive"
+	}
+	if !s.knownNode(node) || (source != "active" && source != "archive") {
+		writeError(w, http.StatusBadRequest, "unsupported task list query")
+		return
+	}
+	num := map[string]int64{"limit": 50, "since": 0, "until": math.MaxInt64}
+	for key := range num {
+		if raw := q.Get(key); raw != "" {
+			n, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "bad "+key)
+				return
+			}
+			num[key] = n
+		}
+	}
+	user, token := TaskOwner, ""
+	if source == "archive" { // PVE splits the token off archived rows only
+		user, token, _ = strings.Cut(TaskOwner, "!")
+	}
+
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+	var tasks []*taskRecord
+	for _, t := range s.store.tasks {
+		start := t.StartedAt.Unix()
+		if t.Node == node && s.store.taskCompletedLocked(t) == (source == "archive") &&
+			start >= num["since"] && start <= num["until"] &&
+			strings.Contains(strings.ToLower(user), strings.ToLower(q.Get("userfilter"))) &&
+			(q.Get("vmid") == "" || q.Get("vmid") == t.ID) {
+			tasks = append(tasks, t)
+		}
+	}
+	slices.SortFunc(tasks, func(a, b *taskRecord) int {
+		return b.StartedAt.Add(b.Duration).Compare(a.StartedAt.Add(a.Duration))
+	})
+	out := []map[string]any{}
+	for _, t := range tasks[:min(int64(len(tasks)), max(num["limit"], 0))] {
+		row := map[string]any{
+			"upid": t.UPID, "node": t.Node, "type": t.Type, "id": t.ID,
+			"user": user, "starttime": t.StartedAt.Unix(), "status": "RUNNING",
+		}
+		if source == "archive" {
+			row["tokenid"] = token
+			row["endtime"] = t.StartedAt.Add(t.Duration).Unix()
+			row["status"] = s.taskExitLocked(t)
+		}
+		out = append(out, row)
+	}
+	writeData(w, out)
+}
+
 func (s *Server) handleTaskStatus(w http.ResponseWriter, r *http.Request) {
 	upid := chi.URLParam(r, "upid")
 	s.store.mu.Lock()
@@ -1012,17 +1116,7 @@ func (s *Server) handleTaskStatus(w http.ResponseWriter, r *http.Request) {
 	exit := ""
 	if s.store.taskCompletedLocked(t) {
 		status = "stopped"
-		exit = "OK"
-		// FaultTaskFails: the task completes (per its normal duration)
-		// but with a failure exit status, modelling real Proxmox tasks
-		// that finish with "TASK ERROR: ...". Matched by the affected
-		// VMID (taskRecord.ID) and, optionally, the task type. This
-		// drives the orchestrator's failure-classification path for
-		// failed (not hung) tasks.
-		taskVMID, _ := strconv.Atoi(t.ID)
-		if f, ok := s.store.matchFaultLocked(FaultTaskFails, taskVMID); ok && (f.TaskType == "" || f.TaskType == t.Type) {
-			exit = "TASK ERROR: injected " + t.Type + " failure"
-		}
+		exit = s.taskExitLocked(t)
 	}
 	writeData(w, map[string]any{
 		"upid":       t.UPID,
@@ -1032,7 +1126,7 @@ func (s *Server) handleTaskStatus(w http.ResponseWriter, r *http.Request) {
 		"exitstatus": exit,
 		"starttime":  float64(t.StartedAt.Unix()),
 		"node":       t.Node,
-		"user":       "scaleset@pve!automation",
+		"user":       TaskOwner,
 	})
 }
 
@@ -1048,9 +1142,12 @@ func vmJSON(v *vmRecord) map[string]any {
 		"tags":   v.Tags,
 		"maxmem": guestMemoryBytes(v),
 		"cpus":   guestVCPUs(v),
+		"uptime": int64(0),
 	}
 	if v.Running {
 		out["status"] = "running"
+		out["pid"] = v.PID
+		out["uptime"] = int64(time.Since(v.StartedAt).Seconds())
 	}
 	if v.Template {
 		out["template"] = 1
